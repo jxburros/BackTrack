@@ -2,7 +2,7 @@
 
 What is done, what is in progress and what comes next, with every open issue placed on it. It
 sums up the [plans](docs/plans/overall.md), the [changelog](CHANGELOG.md) and the issues as of
-2026-10-31 (BackTrack 0.7.0). The plans keep the detail; update this page when a milestone moves
+2026-12-20 (BackTrack 0.7.1). The plans keep the detail; update this page when a milestone moves
 or an issue opens or closes.
 
 ## Where BackTrack stands
@@ -21,8 +21,9 @@ or an issue opens or closes.
   BackTrack Surveil and the BackTrack hub with its TRAIN tab (not code-signed or notarized).
   Song Deck's one-click install pins v0.6.1 and its page runs v0.6.1's WebAssembly build.
   The v0.5.1 draft on GitHub is empty, left by the failed run that 0.6.1 fixed.
-- **Versioned, not released:** 0.7.0, Explode S0 ([apps/explode/](apps/explode/README.md)). The
-  release workflow does not package Explode yet; that is S3, with the first trained model.
+- **Versioned, not released:** 0.7.0, Explode S0 ([apps/explode/](apps/explode/README.md)), and
+  0.7.1, the audit fixes. The release workflow does not package Explode yet; that is S3, with the
+  first trained model.
 - **Not built:** Explode's trained models, the theory models, GPU builds.
 
 ## Milestones
@@ -89,6 +90,10 @@ Status is **done**, **in progress**, **next** (start soon) or **later**.
 - Explode S0 (0.7.0): `backtrack-explode` (CLI, server on 8827, page), chunked STFT processing,
   averaging passes, the residual share-out and a placeholder mask model. Song Deck's separation
   adapter works with it unchanged and gets stems that sum to the mix.
+- 0.7.1: fixes from a full audit (see the [changelog](CHANGELOG.md)): hostile audio can no longer
+  make the servers allocate gigabytes, DNS rebinding off loopback, Explode's memory no longer grows
+  with song length, the hub's TRAIN tab no longer freezes it, training's skip-if-unchanged and
+  Stop, and sanitizer builds in CI.
 
 **Now**
 

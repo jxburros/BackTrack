@@ -6,6 +6,64 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.7.1] - Unreleased
+
+Fixes from a full audit of the apps, the hub, training and CI.
+
+### Security
+
+- **Decoding can no longer be made to allocate gigabytes.** A WAV's frame count (RF64 `ds64`, an
+  ADPCM `fact` chunk) was trusted before the length check: an 88-byte file made either server use
+  10.6 GB. WAV, FLAC and MP3 now decode block by block into a buffer that grows only with what is
+  really there and stops at the length limit (`--max-seconds`, default 3600 s, now in both apps).
+- **DNS rebinding off loopback.** Bound to another address without `--api-key`, the servers
+  accepted any `Host`; now only this machine's names and addresses (plus `--allow-host`) are.
+- **Model files are checked**: a string array where numbers belong aborted the server, and
+  out-of-range front-end values could hang it or index out of bounds.
+- The page's CSP no longer allows inline scripts (the theme bootstrap is `ui/theme.js`).
+- The desktop apps' commands are scoped (the hub's window only), windows cannot be navigated away
+  by a stray drop, the TRAIN tab never deletes a venv it didn't make, and a plugin id from a file
+  is validated before its folder is replaced.
+
+### Fixed
+
+- **Explode memory no longer grows with song length** on the command line (stems stream to disk
+  as chunks finish: 10 minutes peaks at 0.5 GB on one thread, was 2.2 GB) and is about a third
+  lower in `serve` (10 minutes float32: 2.2 GB, was 3.5 GB); chunks run on several threads
+  (`--threads`, 10 minutes in 12.5 s on four, was 47 s).
+- **Explode `instrumental`** asked for alone was the whole mix, vocals included; it is now the mix
+  minus the vocals. Responses carry `names` in the order asked; pcm output reports clipping;
+  `--chunk` is checked (2-60 s; a huge value corrupted the heap); 5.1 and other layouts fold down
+  properly; stem names are trimmed.
+- **Surveil**: a 1-hour input peaks at about 3.5 GB (was about 5 GB); grid snapping can no longer
+  overlap same-pitch notes in the MIDI; `serve --model X` applies only to sources X covers.
+- **Servers**: a full queue is refused before the body is read, the queue is first in, first out,
+  request bodies are freed once read, and stopping on a signal is safe; unknown options are errors;
+  the banner prints the bound port; CORS exposes `X-Cancelled-Jobs`.
+- **The page**: stems are saved under the name of the song they came from; Cancel works during
+  upload; long songs get a clear message instead of a parse error, and the piano roll draws for
+  long songs; keyboard seeking; blast-zone's piano roll is readable.
+- **The hub**: the TRAIN tab no longer searches the home folder on every poll (the hub froze on
+  some machines); a server the window was using is restarted when it goes away; Explode's tile no
+  longer points at an installer that does not exist; Stop on Windows says Stopped.
+- **Training**: code changes are seen by "skip if unchanged" outside a git checkout (the hub's
+  bundled trainer); Stop ends the running step's processes on Linux and macOS; resumes are
+  reproducible; BabySlakh is skipped when Slakh2100 is read too (its 20 songs are Slakh's);
+  E-GMD and Groove downloads are checked by size and MD5.
+- **WebAssembly**: out-of-memory is a `SurveilError` instead of silent corruption.
+- x64 builds say so when the CPU lacks AVX2, FMA or F16C instead of crashing.
+
+### Changed
+
+- CI runs sanitizer (ASan and UBSan) builds of the tests, the Explode unit tests, the pipeline's
+  dry run and Windows training checks; workflow actions are pinned to commits.
+
+## [0.7.0] - Unreleased
+
+Explode S0. Versioned, not published: the release workflow packages Explode from S3.
+
 ### Added
 
 - **BackTrack Explode** (0.7.0, milestone S0), the stem separator, on the shared core:
@@ -27,6 +85,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Surveil's command-line helpers moved to `apps/common/cli.h`, shared with Explode. No change in
   behaviour.
 
+## [0.6.1] - 2026-10-24
+
+Published with 0.5.1 and 0.6.0, which were never released on their own.
+
 ### Fixed
 
 - **Release publishing** (0.6.1): the release workflow and validation pinned release-infrastructure
@@ -34,6 +96,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   releases/tags/<tag>` never returns drafts), so the v0.5.1 run failed with a 404 after building
   everything and left an empty draft. Both pins now point at `d7f42f9`, which finds drafts in the
   release list (the same move Onyx Engine made); the reusable workflows' interfaces are unchanged.
+
+## [0.6.0] - 2026-10-24 (in 0.6.1)
 
 ### Added
 
@@ -75,6 +139,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **ggml `f1aa6a3`** (0.27.0, was `36da571`), the revision Onyx Engine's llama.cpp pin (b11820)
   synced. Every model still passes the PyTorch parity check; likelihoods move by up to 3e-3 and
   three of about 1,800 test notes change.
+
+## [0.5.1] - 2026-10-22 (in 0.6.1)
+
+### Added
 
 - **Degradation augmentation** (`training/augment.py`): `--augment room,noise,mic,compress,clip,wow,codec`
   (or `all`) and `--augment-copies N` on `train_drums` and `train_pitched` train on degraded copies

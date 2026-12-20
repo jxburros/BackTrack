@@ -13,7 +13,7 @@ Each works on its own (command line, or the page the binary serves) and as a pro
 transcription bridge contracts. Everything runs locally on [ggml](https://github.com/ggml-org/ggml),
 with weights in GGUF; no Python at run time.
 
-> **Status: 0.7.0, milestone M5 in progress; the latest release is v0.6.1 (M4).** Explode's first
+> **Status: 0.7.1, milestone M5 in progress; the latest release is v0.6.1 (M4).** Explode's first
 > stage (S0) is built: it runs on the shared core with a placeholder model (masks, no training),
 > rough stems that always sum back to the mix, from source only (the release archives and
 > installers carry Surveil; Explode joins them with its first trained model). Surveil has trained
