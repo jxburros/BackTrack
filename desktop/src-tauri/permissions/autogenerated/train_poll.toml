@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-train-poll"
+description = "Enables the train_poll command without any pre-configured scope."
+commands.allow = ["train_poll"]
+
+[[permission]]
+identifier = "deny-train-poll"
+description = "Denies the train_poll command without any pre-configured scope."
+commands.deny = ["train_poll"]

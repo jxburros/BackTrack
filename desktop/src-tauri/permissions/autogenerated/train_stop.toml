@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-train-stop"
+description = "Enables the train_stop command without any pre-configured scope."
+commands.allow = ["train_stop"]
+
+[[permission]]
+identifier = "deny-train-stop"
+description = "Denies the train_stop command without any pre-configured scope."
+commands.deny = ["train_stop"]
