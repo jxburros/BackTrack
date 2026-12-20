@@ -54,6 +54,9 @@ bool is_monophonic(const std::string & source);
 std::pair<int, int> pitch_range(const std::string & source);  // inclusive MIDI range
 int default_program(const std::string & source);              // -1 when there is no sensible default
 
-std::vector<Note> pick_notes(const Activations & act, const ModelSpec & spec, const PickOptions & options);
+// Checks progress for cancellation (the chord priors can be long work).
+// Notes of one pitch never overlap.
+std::vector<Note> pick_notes(const Activations & act, const ModelSpec & spec, const PickOptions & options,
+                             const backtrack::Progress & progress = {});
 
 } // namespace surveil

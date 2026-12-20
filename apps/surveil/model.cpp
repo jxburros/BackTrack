@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <map>
 #include <random>
 
@@ -30,6 +31,27 @@ std::vector<std::string> drum_classes() {
     return {"kick", "snare", "toms", "hihat_closed", "hihat_open", "crash", "ride"};
 }
 std::vector<int> drum_notes() { return {36, 38, 45, 42, 46, 49, 51}; }
+
+// A metadata number that must be a whole number in [lo, hi]; `fallback` when absent.
+int whole(const GgufFile & f, const char * key, int fallback, int lo, int hi) {
+    if (!f.has(key)) return fallback;
+    const double v = f.number(key, std::nan(""));
+    if (!(v >= lo && v <= hi) || v != std::floor(v))
+        throw BadInput(f.path() + ": " + key + " must be a whole number from " + std::to_string(lo) + " to " + std::to_string(hi));
+    return int(v);
+}
+
+// A metadata number in [lo, hi]; `fallback` when absent.
+double real(const GgufFile & f, const char * key, double fallback, double lo, double hi) {
+    if (!f.has(key)) return fallback;
+    const double v = f.number(key, std::nan(""));
+    if (!(v >= lo && v <= hi)) {
+        char range[64];
+        std::snprintf(range, sizeof range, "%g to %g", lo, hi);
+        throw BadInput(f.path() + ": " + key + " must be a number from " + range);
+    }
+    return v;
+}
 
 } // namespace
 
@@ -73,18 +95,26 @@ std::unique_ptr<Model> Model::load(std::unique_ptr<GgufFile> file, const std::st
     s.kind = f.str("audio.kind", "pitched");
     if (s.kind != "pitched" && s.kind != "drums") throw BadInput(f.path() + ": unknown audio.kind '" + s.kind + "'");
 
+    // Front-end settings, each checked against a sane range: a hostile or
+    // broken file must fail here with a message, not overflow an int, loop or
+    // allocate without bound later on.
     backtrack::HcqtConfig & fc = s.front;
-    fc.sample_rate = info.sample_rate > 0 ? info.sample_rate : fc.sample_rate;
-    fc.hop = int(f.number("audio.hop", fc.hop));
-    fc.fmin = f.number("audio.fmin", fc.fmin);
-    fc.bins_per_semitone = int(f.number("audio.bins_per_semitone", fc.bins_per_semitone));
-    fc.n_bins = int(f.number("audio.n_bins", fc.n_bins));
-    fc.top_fraction = f.number("audio.top_fraction", fc.top_fraction);
-    fc.filter_scale = f.number("audio.filter_scale", fc.filter_scale);
-    std::vector<double> harmonics = f.numbers("audio.harmonics");
-    if (!harmonics.empty()) fc.harmonics.assign(harmonics.begin(), harmonics.end());
-    if (fc.hop <= 0 || fc.n_bins <= 0 || fc.bins_per_semitone <= 0 || fc.n_bins % fc.bins_per_semitone != 0)
-        throw BadInput(f.path() + ": invalid front-end settings");
+    fc.sample_rate = whole(f, "audio.sample_rate", fc.sample_rate, 4000, 192000);
+    fc.hop = whole(f, "audio.hop", fc.hop, 16, 8192);
+    fc.fmin = real(f, "audio.fmin", fc.fmin, 1.0, 20000.0);
+    fc.bins_per_semitone = whole(f, "audio.bins_per_semitone", fc.bins_per_semitone, 1, 12);
+    fc.n_bins = whole(f, "audio.n_bins", fc.n_bins, 1, 128 * fc.bins_per_semitone);
+    fc.top_fraction = real(f, "audio.top_fraction", fc.top_fraction, 0.05, 1.0);
+    fc.filter_scale = real(f, "audio.filter_scale", fc.filter_scale, 0.01, 4.0);
+    if (f.has("audio.harmonics")) {
+        std::vector<double> harmonics = f.numbers("audio.harmonics");
+        if (harmonics.empty() || harmonics.size() > 16)
+            throw BadInput(f.path() + ": audio.harmonics must be an array of 1 to 16 numbers");
+        for (double h : harmonics)
+            if (!(h >= 1.0 / 16 && h <= 16)) throw BadInput(f.path() + ": audio.harmonics values must be from 1/16 to 16");
+        fc.harmonics.assign(harmonics.begin(), harmonics.end());
+    }
+    if (fc.n_bins % fc.bins_per_semitone != 0) throw BadInput(f.path() + ": audio.n_bins is not a multiple of audio.bins_per_semitone");
 
     // Copy every tensor to the backend.
     Impl & im = *(m->impl_ = std::make_unique<Impl>());
@@ -155,13 +185,16 @@ std::unique_ptr<Model> Model::load(std::unique_ptr<GgufFile> file, const std::st
         }
         radius += std::max(int(contour->ne[1] / 2), head_radius);
         s.n_outputs = fc.n_bins / bps;
-        s.pitch_min = int(f.number("audio.pitch_min", 21));
+        s.pitch_min = whole(f, "audio.pitch_min", 21, 0, 128 - s.n_outputs);
     } else {
         s.classes = f.strings("audio.classes");
         std::vector<double> notes = f.numbers("audio.class_notes");
-        if (s.classes.empty() || notes.size() != s.classes.size())
-            throw BadInput(f.path() + ": drum models need audio.classes and audio.class_notes of the same length");
-        for (double n : notes) s.class_notes.push_back(int(n));
+        if (s.classes.empty() || s.classes.size() > 128 || notes.size() != s.classes.size())
+            throw BadInput(f.path() + ": drum models need audio.classes and audio.class_notes (numbers) of the same length");
+        for (double n : notes) {
+            if (!(n >= 0 && n <= 127) || n != std::floor(n)) throw BadInput(f.path() + ": audio.class_notes must be MIDI notes 0-127");
+            s.class_notes.push_back(int(n));
+        }
         s.n_outputs = int(s.classes.size());
         // band: dense over (bins x trunk channels) to D channels; then optional
         // temporal convs tconv1... ([1, kh, C_in, C_out]); then the onset head,
