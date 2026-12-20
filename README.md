@@ -73,8 +73,9 @@ backtrack-surveil INPUT [--stem mix|vocals|bass|drums|piano|guitar|melody|other]
                         [--key "A minor"] [--tempo 120] [--chords chords.json] [--program 33]
                         [--pitch-bends] [-o out.mid] [--json out.json|-]
                         [--activations likelihoods.json|-] [--hcqt hcqt.npy]
-                        [--model ID|FILE.gguf] [--device NAME] [--threads N]
+                        [--model ID|FILE.gguf] [--device NAME] [--threads N] [--max-seconds 3600]
 backtrack-surveil serve [--host 127.0.0.1] [--port 8826] [--api-key KEY] [--allow-origin URL]
+                        [--allow-host NAME] [--max-body-mb 512] [--max-queue 4] [--max-seconds 3600]
 backtrack-surveil models | devices
 backtrack-surveil make-placeholder -o FILE.gguf [--kind drums] [--init random --seed N] [--head temporal]
 ```
@@ -100,13 +101,16 @@ Song Deck can also run Surveil inside its page with nothing to install: the WebA
 ```bash
 backtrack-explode INPUT [--stems vocals,drums,bass,other | --stems vocals,instrumental]
                         [--augment | --passes 1-4] [--format pcm16|pcm24|float32]
-                        [-o DIR] [--json out.json|-] [--chunk SECONDS] [--model ID]
+                        [-o DIR] [--json out.json|-] [--chunk 2-60] [--overlap SECONDS]
+                        [--threads N] [--max-seconds 3600] [--model ID]
 backtrack-explode serve [--host 127.0.0.1] [--port 8827] [--api-key KEY] [--allow-origin URL]
+                        [--allow-host NAME] [--max-body-mb 512] [--max-queue 4] [--threads N]
 backtrack-explode models
 ```
 
 Stems are 44.1 kHz stereo WAV files, one per stem, and they sum back to the input. `other` (or
-`instrumental`, on request) holds whatever the other stems don't. `--augment` averages a second,
+`instrumental`, on request) holds whatever the other stems don't, except that `instrumental`
+never holds the vocals: asked for alone it is the mix minus the vocals. `--augment` averages a second,
 polarity-flipped and channel-swapped pass. In Song Deck, add a separation provider at
 `http://127.0.0.1:8827`: it implements `POST /separate` with `GET /info`'s `stems` and
 `on_request_stems` ([docs/http-api.md](docs/http-api.md#backtrack-explode)). The placeholder is

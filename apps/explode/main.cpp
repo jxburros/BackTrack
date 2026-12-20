@@ -44,7 +44,7 @@ separate:
   --passes N            1-4 passes, averaged: plain, flip + swap, flip, swap (default 1). The
                         placeholder's masks ignore polarity and channel order, so it computes one
   --format F            pcm16 | pcm24 | float32 (default pcm24). pcm clips stems past full
-                        scale (reported); float32 keeps them exact
+                        scale (reported); float32 keeps them unclipped
   -o, --output DIR      folder for the stems, DIR/<stem>.wav (default: INPUT's name with -stems);
                         files of the same names are replaced
   --json FILE           also write the bridge response, without the audio ("-" for stdout)
@@ -62,7 +62,8 @@ serve:
   --port N              port (default 8827)
   --api-key KEY         require "Authorization: Bearer KEY" (default: $BACKTRACK_API_KEY)
   --allow-origin URL    CORS origin, repeatable, replaces the Song Deck defaults; "*" = any
-  --allow-host NAME     extra Host header name accepted while bound to loopback
+  --allow-host NAME     extra Host header name accepted without --api-key (DNS-rebinding
+                        protection; this machine's names and addresses are always accepted)
   --max-body-mb N       largest request body (default 512)
   --max-queue N         jobs that may wait behind the running one (default 4)
   --quiet               no per-request log lines
