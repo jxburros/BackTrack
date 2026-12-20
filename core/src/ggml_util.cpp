@@ -94,8 +94,16 @@ std::vector<double> GgufFile::numbers(const char * key) const {
     int64_t id = gguf_find_key(gguf_, key);
     if (id < 0 || gguf_get_kv_type(gguf_, id) != GGUF_TYPE_ARRAY) return out;
     const gguf_type t = gguf_get_arr_type(gguf_, id);
+    // gguf_get_arr_data asserts (aborts) on a string array: check the type first.
+    switch (t) {
+        case GGUF_TYPE_FLOAT32: case GGUF_TYPE_FLOAT64: case GGUF_TYPE_INT32: case GGUF_TYPE_UINT32: case GGUF_TYPE_INT64:
+        case GGUF_TYPE_UINT64: case GGUF_TYPE_UINT8: case GGUF_TYPE_INT8: case GGUF_TYPE_UINT16: case GGUF_TYPE_INT16:
+            break;
+        default: return out;
+    }
     const void * data = gguf_get_arr_data(gguf_, id);
     const size_t n = gguf_get_arr_n(gguf_, id);
+    out.reserve(n);
     for (size_t i = 0; i < n; i++) {
         switch (t) {
             case GGUF_TYPE_FLOAT32: out.push_back(static_cast<const float *>(data)[i]); break;
@@ -103,6 +111,7 @@ std::vector<double> GgufFile::numbers(const char * key) const {
             case GGUF_TYPE_INT32: out.push_back(static_cast<const int32_t *>(data)[i]); break;
             case GGUF_TYPE_UINT32: out.push_back(static_cast<const uint32_t *>(data)[i]); break;
             case GGUF_TYPE_INT64: out.push_back(double(static_cast<const int64_t *>(data)[i])); break;
+            case GGUF_TYPE_UINT64: out.push_back(double(static_cast<const uint64_t *>(data)[i])); break;
             case GGUF_TYPE_UINT8: out.push_back(static_cast<const uint8_t *>(data)[i]); break;
             case GGUF_TYPE_INT8: out.push_back(static_cast<const int8_t *>(data)[i]); break;
             case GGUF_TYPE_UINT16: out.push_back(static_cast<const uint16_t *>(data)[i]); break;
@@ -121,7 +130,8 @@ AudioModelInfo read_audio_model_info(const GgufFile & f) {
     info.license = f.str("general.license");
     info.task = f.str("audio.task");
     info.stems = f.strings("audio.stems");
-    info.sample_rate = int(f.number("audio.sample_rate"));
+    const double rate = f.number("audio.sample_rate");
+    info.sample_rate = rate >= 0 && rate <= 1e7 ? int(rate) : -1;  // out of range: -1, which every app rejects
     info.placeholder = f.flag("audio.placeholder");
     return info;
 }
