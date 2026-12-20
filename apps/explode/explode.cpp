@@ -3,8 +3,19 @@
 #include "backtrack/version.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <cstring>
+#include <exception>
+#include <mutex>
+#include <thread>
+
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace explode {
 
@@ -38,6 +49,7 @@ public:
         info_.stems = {"vocals", "drums", "bass", "other"};
         info_.on_request_stems = {"instrumental"};
         info_.placeholder = true;
+        info_.equivariant = true;  // the masks see only magnitudes and how alike the channels are
     }
     const ModelInfo & info() const override { return info_; }
 
@@ -127,7 +139,7 @@ const Model & Registry::get(const std::string & id) const {
 }
 
 // ---------------------------------------------------------------------------
-// Stems asked for
+// Options and the stems asked for
 // ---------------------------------------------------------------------------
 
 const char * pass_name(int pass) {
@@ -135,96 +147,195 @@ const char * pass_name(int pass) {
     return pass >= 0 && pass < 4 ? kNames[pass] : "?";
 }
 
+Settings resolve_options(const ModelInfo & info, const Options & opt) {
+    if (opt.passes < 1 || opt.passes > 4) throw BadInput("passes must be 1-4");
+    Settings s;
+    s.chunk_seconds = opt.chunk_seconds == 0 ? info.chunk_seconds : opt.chunk_seconds;
+    s.overlap_seconds = opt.overlap_seconds == 0 ? info.overlap_seconds : opt.overlap_seconds;
+    char msg[160];
+    if (!(s.chunk_seconds >= kMinChunkSeconds && s.chunk_seconds <= kMaxChunkSeconds)) {
+        std::snprintf(msg, sizeof msg, "chunk must be %g-%g seconds (got %g)", kMinChunkSeconds, kMaxChunkSeconds, s.chunk_seconds);
+        throw BadInput(msg);
+    }
+    if (!(s.overlap_seconds >= kMinOverlapSeconds && s.overlap_seconds * 2 <= s.chunk_seconds)) {
+        std::snprintf(msg, sizeof msg, "overlap must be %g s to half the chunk, %g s (got %g)", kMinOverlapSeconds,
+                      s.chunk_seconds / 2, s.overlap_seconds);
+        throw BadInput(msg);
+    }
+    if (opt.threads < 0 || opt.threads > kMaxThreads)
+        throw BadInput("threads must be 0 (automatic) to " + std::to_string(kMaxThreads));
+    s.passes = opt.passes;
+    s.passes_computed = info.equivariant ? 1 : opt.passes;
+    const int cpus = int(std::max(1u, std::thread::hardware_concurrency()));
+    s.threads = opt.threads ? opt.threads : std::min(kDefaultThreads, cpus);
+    if (info.max_parallel > 0) s.threads = std::min(s.threads, info.max_parallel);
+    return s;
+}
+
+namespace {
+
+std::string trim(const std::string & s) {
+    const char * ws = " \t\r\n\f\v";
+    const size_t a = s.find_first_not_of(ws);
+    if (a == std::string::npos) return "";
+    return s.substr(a, s.find_last_not_of(ws) - a + 1);
+}
+
+} // namespace
+
 StemPlan plan_stems(const ModelInfo & model, const std::vector<std::string> & requested) {
-    StemPlan plan;
+    auto has = [](const std::vector<std::string> & v, const std::string & s) { return std::find(v.begin(), v.end(), s) != v.end(); };
     std::vector<std::string> want;
-    for (const std::string & s : requested.empty() ? model.stems : requested) {
-        const bool known = std::find(model.stems.begin(), model.stems.end(), s) != model.stems.end() ||
-                           std::find(model.on_request_stems.begin(), model.on_request_stems.end(), s) != model.on_request_stems.end();
-        if (!known) {
+    for (const std::string & raw : requested) {
+        const std::string s = trim(raw);
+        if (s.empty()) continue;
+        if (!has(model.stems, s) && !has(model.on_request_stems, s)) {
             std::string list;
             for (const auto & v : model.stems) list += (list.empty() ? "" : ", ") + v;
             for (const auto & v : model.on_request_stems) list += ", " + v;
             throw BadInput("model " + model.id + " cannot make the stem '" + s + "' (it makes " + list + ")");
         }
-        if (std::find(want.begin(), want.end(), s) == want.end()) want.push_back(s);
+        if (!has(want, s)) want.push_back(s);
     }
-    const bool other = std::find(want.begin(), want.end(), "other") != want.end();
-    const bool instrumental = std::find(want.begin(), want.end(), "instrumental") != want.end();
-    if (other && instrumental) throw BadInput("ask for 'other' or 'instrumental', not both: either one holds the rest");
+    if (want.empty()) want = model.stems;
+    if (has(want, "other") && has(want, "instrumental"))
+        throw BadInput("ask for 'other' or 'instrumental', not both: either one holds the rest");
+
+    StemPlan plan;
     plan.outputs = want;
     int rest = -1;
     for (size_t i = 0; i < want.size(); i++)
         if (want[i] == "other" || want[i] == "instrumental") rest = int(i);
+    const bool instrumental = rest >= 0 && want[size_t(rest)] == "instrumental";
+    const bool other_alone = want.size() == 1 && want[0] == "other" && has(model.stems, "other");
     for (const std::string & s : model.stems) {
         auto it = std::find(want.begin(), want.end(), s);
         if (it != want.end() && s != "other") {
             plan.target.push_back(int(it - want.begin()));
-            continue;
+        } else if (other_alone) {
+            plan.target.push_back(s == "other" ? 0 : -1);  // the model's own "other", not the whole mix
+        } else if (instrumental && s == "vocals") {
+            plan.target.push_back(-1);                     // instrumental is the mix without the vocals
+        } else {
+            if (rest < 0) {  // nothing asked for can hold this stem: keep it as "other", so the stems still sum to the mix
+                plan.outputs.push_back("other");
+                rest = int(plan.outputs.size() - 1);
+            }
+            plan.target.push_back(rest);
         }
-        if (rest < 0) {  // nothing asked for can hold this stem: keep it as "other", so the stems still sum to the mix
-            plan.outputs.push_back("other");
-            rest = int(plan.outputs.size() - 1);
-        }
-        plan.target.push_back(rest);
     }
     return plan;
+}
+
+// ---------------------------------------------------------------------------
+// The mix
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Fold-down gains for the standard layouts (WAVE_FORMAT_EXTENSIBLE default order, as FLAC
+// defines them). false for layouts it does not know.
+bool downmix_gains(int channels, std::vector<float> & gl, std::vector<float> & gr) {
+    const float k = 0.70710678f;  // -3 dB
+    enum Sp { FL, FR, FC, LFE, BL, BR, BC, SL, SR };
+    static const std::vector<std::vector<Sp>> kLayouts = {
+        {FL, FR, FC},                          // 3: L R C
+        {FL, FR, BL, BR},                      // 4: quad
+        {FL, FR, FC, BL, BR},                  // 5: 5.0
+        {FL, FR, FC, LFE, BL, BR},             // 6: 5.1
+        {FL, FR, FC, LFE, BC, SL, SR},         // 7: 6.1
+        {FL, FR, FC, LFE, BL, BR, SL, SR},     // 8: 7.1
+    };
+    if (channels < 3 || channels > 8) return false;
+    gl.assign(size_t(channels), 0.f);
+    gr.assign(size_t(channels), 0.f);
+    const auto & layout = kLayouts[size_t(channels - 3)];
+    for (size_t c = 0; c < layout.size(); c++) {
+        switch (layout[c]) {
+        case FL: gl[c] = 1.f; break;
+        case FR: gr[c] = 1.f; break;
+        case FC: gl[c] = gr[c] = k; break;
+        case LFE: break;  // left out, as in the ITU downmix
+        case BL: case SL: gl[c] = k; break;
+        case BR: case SR: gr[c] = k; break;
+        case BC: gl[c] = gr[c] = 0.5f; break;
+        }
+    }
+    float sl = 0, sr = 0;
+    for (size_t c = 0; c < layout.size(); c++) { sl += gl[c]; sr += gr[c]; }
+    for (size_t c = 0; c < layout.size(); c++) { gl[c] /= sl; gr[c] /= sr; }
+    return true;
+}
+
+} // namespace
+
+Stereo to_stereo_44k(Audio a, const Progress & progress) {
+    const size_t n = a.frames();
+    if (a.channels < 1 || !n) throw BadInput("the audio is empty");
+    Stereo s;
+    s.l.resize(n);
+    s.r.resize(n);
+    const int c = a.channels;
+    const float * x = a.samples.data();
+    std::vector<float> gl, gr;
+    if (c == 1) {
+        for (size_t i = 0; i < n; i++) s.l[i] = s.r[i] = x[i];
+    } else if (c == 2) {
+        for (size_t i = 0; i < n; i++) {
+            s.l[i] = x[2 * i];
+            s.r[i] = x[2 * i + 1];
+        }
+    } else {
+        if (!downmix_gains(c, gl, gr)) {  // an unknown layout: even channels left, odd right, averaged
+            gl.assign(size_t(c), 0.f);
+            gr.assign(size_t(c), 0.f);
+            const int nl = (c + 1) / 2, nr = c / 2;
+            for (int ch = 0; ch < c; ch++) (ch % 2 ? gr : gl)[size_t(ch)] = 1.f / float(ch % 2 ? nr : nl);
+        }
+        for (size_t i = 0; i < n; i++) {
+            float l = 0, r = 0;
+            for (int ch = 0; ch < c; ch++) {
+                const float v = x[i * size_t(c) + size_t(ch)];
+                l += gl[size_t(ch)] * v;
+                r += gr[size_t(ch)] * v;
+            }
+            s.l[i] = l;
+            s.r[i] = r;
+        }
+    }
+    const int rate = a.sample_rate;
+    a = Audio();  // the input is read: free it before resampling
+    if (rate != kSampleRate) {
+        progress.step("resample", 0.02);
+        s.l = backtrack::resample(s.l, rate, kSampleRate, progress);
+        s.r = backtrack::resample(s.r, rate, kSampleRate, progress);
+    }
+    if (s.l.empty()) throw BadInput("the audio is too short: less than one sample at 44.1 kHz");
+    return s;
+}
+
+std::vector<Chunk> chunk_layout(size_t n, size_t chunk, size_t overlap) {
+    if (chunk <= overlap) throw BadInput("the chunk must be longer than the overlap");
+    if (n <= chunk) return {{0, n}};
+    // The fewest chunks of `chunk` samples that cover n with overlaps of at least `overlap`,
+    // spread evenly from 0 to n - chunk.
+    const size_t step = chunk - overlap, count = (n - overlap + step - 1) / step, span = n - chunk;
+    const size_t q = span / (count - 1), rem = span % (count - 1);
+    std::vector<Chunk> out(count);
+    for (size_t k = 0; k < count; k++) {
+        out[k].start = k * q + k * rem / (count - 1);
+        out[k].end = out[k].start + chunk;
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------
 // The pipeline
 // ---------------------------------------------------------------------------
 
-Audio to_stereo_44k(const Audio & a, const Progress & progress) {
-    const size_t n = a.frames();
-    if (a.channels < 1 || !n) throw BadInput("the audio is empty");
-    std::vector<float> l(n), r(n);
-    if (a.channels == 1) {
-        for (size_t i = 0; i < n; i++) l[i] = r[i] = a.samples[i];
-    } else {
-        const int c = a.channels, nl = (c + 1) / 2, nr = c / 2;
-        for (size_t i = 0; i < n; i++) {
-            float sl = 0, sr = 0;
-            for (int ch = 0; ch < c; ch++) (ch % 2 ? sr : sl) += a.samples[i * size_t(c) + size_t(ch)];
-            l[i] = sl / float(nl);
-            r[i] = sr / float(nr);
-        }
-    }
-    if (a.sample_rate != kSampleRate) {
-        progress.step("resample", 0.02);
-        l = backtrack::resample(l, a.sample_rate, kSampleRate, progress);
-        r = backtrack::resample(r, a.sample_rate, kSampleRate, progress);
-    }
-    Audio out;
-    out.sample_rate = kSampleRate;
-    out.channels = 2;
-    out.samples.resize(l.size() * 2);
-    for (size_t i = 0; i < l.size(); i++) {
-        out.samples[2 * i] = l[i];
-        out.samples[2 * i + 1] = r[i];
-    }
-    return out;
-}
-
 namespace {
 
-struct Chunk {
-    size_t start, end;
-};
-
-std::vector<Chunk> make_chunks(size_t n, size_t chunk, size_t overlap) {
-    std::vector<Chunk> out;
-    size_t s = 0;
-    while (true) {
-        const size_t e = std::min(n, s + chunk);
-        out.push_back({s, e});
-        if (e == n) break;
-        s = e - overlap;
-    }
-    return out;
-}
-
-// One pass over one chunk: the output stems' samples (interleaved stereo), which sum to the chunk.
+// One pass over one chunk: each output stem's samples, which together sum to the chunk.
 void run_chunk(const Model & model, const backtrack::Stft & stft, const StemPlan & plan, const std::vector<float> & l,
                const std::vector<float> & r, std::vector<std::vector<float>> & out_l, std::vector<std::vector<float>> & out_r,
                const Progress & progress) {
@@ -240,10 +351,8 @@ void run_chunk(const Model & model, const backtrack::Stft & stft, const StemPlan
     for (size_t s = 0; s < ns; s++)
         if (sl[s].size() != cells || sr[s].size() != cells) throw std::runtime_error("the model returned a spectrum of the wrong size");
 
-    // Share out the residual (mix - sum of the stems) by each stem's power in the bin, so the stems
-    // sum to the mix exactly; then add each model stem into its output stem.
-    const size_t no = plan.outputs.size();
-    std::vector<Spectrum> ol(no, Spectrum(cells)), orr(no, Spectrum(cells));
+    // Share out the residual (mix - sum of the stems) by each stem's power in the bin, in place,
+    // so the stems sum to the mix exactly.
     std::vector<float> pow_l(ns), pow_r(ns);
     for (size_t i = 0; i < cells; i++) {
         cf res_l = xl[i], res_r = xr[i];
@@ -258,92 +367,365 @@ void run_chunk(const Model & model, const backtrack::Stft & stft, const StemPlan
         }
         for (size_t s = 0; s < ns; s++) {
             const float wl = tl > 1e-30f ? pow_l[s] / tl : 1.f / float(ns), wr = tr > 1e-30f ? pow_r[s] / tr : 1.f / float(ns);
-            const size_t o = size_t(plan.target[s]);
-            ol[o][i] += sl[s][i] + wl * res_l;
-            orr[o][i] += sr[s][i] + wr * res_r;
+            sl[s][i] += wl * res_l;
+            sr[s][i] += wr * res_r;
         }
     }
-    out_l.assign(no, std::vector<float>(n));
-    out_r.assign(no, std::vector<float>(n));
-    for (size_t o = 0; o < no; o++) stft.inverse(ol[o], orr[o], n, out_l[o].data(), out_r[o].data());
+    Spectrum().swap(xl);
+    Spectrum().swap(xr);
+
+    // Add each model stem into the first one going to the same output stem (freeing the rest),
+    // then one inverse STFT per output stem.
+    const size_t no = plan.outputs.size();
+    std::vector<int> first(no, -1);
+    for (size_t s = 0; s < ns; s++) {
+        const int o = plan.target[s];
+        if (o >= 0 && first[size_t(o)] < 0) {
+            first[size_t(o)] = int(s);
+            continue;
+        }
+        if (o >= 0) {
+            Spectrum & dl = sl[size_t(first[size_t(o)])], & dr = sr[size_t(first[size_t(o)])];
+            for (size_t i = 0; i < cells; i++) {
+                dl[i] += sl[s][i];
+                dr[i] += sr[s][i];
+            }
+        }
+        Spectrum().swap(sl[s]);
+        Spectrum().swap(sr[s]);
+    }
+    out_l.resize(no);
+    out_r.resize(no);
+    for (size_t o = 0; o < no; o++) {
+        out_l[o].assign(n, 0.f);
+        out_r[o].assign(n, 0.f);
+        if (first[o] < 0) continue;
+        const size_t f = size_t(first[o]);
+        stft.inverse(sl[f], sr[f], n, out_l[o].data(), out_r[o].data());
+        Spectrum().swap(sl[f]);
+        Spectrum().swap(sr[f]);
+    }
 }
 
 } // namespace
 
-Result separate(const Audio & audio, const Model & model, const Options & opt, const Progress & progress) {
-    if (opt.passes < 1 || opt.passes > 4) throw BadInput("passes must be 1-4");
-    if (!(opt.chunk_seconds >= 2.0) || !(opt.overlap_seconds >= 0.1) || opt.overlap_seconds * 2 > opt.chunk_seconds)
-        throw BadInput("chunks must be at least 2 s and at least twice the overlap (at least 0.1 s)");
-    const ModelInfo & info = model.info();
-    const StemPlan plan = plan_stems(info, opt.stems);
+namespace {
 
-    Result res;
-    res.mix = to_stereo_44k(audio, progress);
-    res.model = info.id;
-    res.placeholder = info.placeholder;
-    res.passes = opt.passes;
-    res.names = plan.outputs;
-    const size_t n = res.mix.frames();
-    res.seconds = double(n) / kSampleRate;
+// Hands the memory the chunks' threads freed back to the system: glibc keeps it in per-thread
+// arenas otherwise, and a server's resident size would stay at its peak.
+void release_free_memory() {
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+
+Summary run_pipeline(const Stereo & mix, const Model & model, const Options & opt, const StemSink & sink,
+                     const Progress & progress) {
+    const ModelInfo & info = model.info();
+    const Settings set = resolve_options(info, opt);
+    const StemPlan plan = plan_stems(info, opt.stems);
+    const size_t n = mix.frames();
+    if (!n || mix.r.size() != n) throw BadInput("the audio is empty");
 
     const backtrack::Stft stft(info.n_fft, info.hop);
-    const size_t overlap = size_t(opt.overlap_seconds * kSampleRate);
-    const auto chunks = make_chunks(n, size_t(opt.chunk_seconds * kSampleRate), overlap);
-    res.chunks = int(chunks.size());
-    const size_t no = plan.outputs.size();
-    std::vector<std::vector<float>> acc_l(no, std::vector<float>(n, 0.f)), acc_r(no, std::vector<float>(n, 0.f));
+    const size_t chunk = size_t(std::llround(set.chunk_seconds * kSampleRate));
+    const size_t overlap = size_t(std::llround(set.overlap_seconds * kSampleRate));
+    const std::vector<Chunk> chunks = chunk_layout(n, chunk, overlap);
+    const size_t nc = chunks.size(), no = plan.outputs.size();
+    const int passes = set.passes_computed;
 
-    const int total = res.chunks * opt.passes;
-    char stage[64];
-    for (size_t c = 0; c < chunks.size(); c++) {
+    Summary sum;
+    sum.names = plan.outputs;
+    sum.model = info.id;
+    sum.placeholder = info.placeholder;
+    sum.passes = set.passes;
+    sum.passes_computed = passes;
+    sum.chunks = int(nc);
+    sum.threads = int(std::min(size_t(set.threads), nc));
+    sum.frames = n;
+    sum.seconds = double(n) / kSampleRate;
+    sum.peaks.assign(no, 0.f);
+    for (size_t i = 0; i < n; i++) sum.mix_peak = std::max(sum.mix_peak, std::max(std::fabs(mix.l[i]), std::fabs(mix.r[i])));
+
+    // Workers take chunks in order, at most `window` ahead of the one being written out, and
+    // leave each chunk's stems (interleaved, averaged over the passes) in `done`.
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::vector<std::vector<float>>> done(nc);
+    std::vector<char> ready(nc, 0);
+    std::vector<int> passes_done(nc, 0);
+    size_t next = 0, consumed = 0, units = 0;
+    std::atomic<bool> abort{false};
+    std::exception_ptr error;
+    const size_t window = size_t(sum.threads) + 1;
+    Progress worker_progress;
+    worker_progress.cancelled = [&abort] { return abort.load(); };
+
+    auto separate_chunk = [&](size_t c) {
         const Chunk ch = chunks[c];
         const size_t len = ch.end - ch.start;
-        // Linear crossfades: chunk c fades in where chunk c-1 fades out, and the two sum to one.
-        std::vector<float> fade(len, 1.f);
-        if (c > 0)
-            for (size_t i = 0; i < overlap && i < len; i++) fade[i] = float(i + 0.5) / float(overlap);
-        if (c + 1 < chunks.size())
-            for (size_t i = 0; i < overlap && i < len; i++) fade[len - 1 - i] *= float(i + 0.5) / float(overlap);
-
-        for (int p = 0; p < opt.passes; p++) {
-            const int done = int(c) * opt.passes + p;
-            std::snprintf(stage, sizeof stage, "chunk %zu/%zu, pass %d/%d", c + 1, chunks.size(), p + 1, opt.passes);
-            progress.step(stage, 0.05 + 0.9 * done / total);
+        std::vector<std::vector<float>> y(no, std::vector<float>(2 * len, 0.f));
+        std::vector<float> l(len), r(len);
+        std::vector<std::vector<float>> yl, yr;
+        for (int p = 0; p < passes; p++) {
             // flip: polarity inverted; swap: left and right exchanged. Both are undone on the way out.
             const bool flip = p == 1 || p == 2, swap = p == 1 || p == 3;
             const float sign = flip ? -1.f : 1.f;
-            std::vector<float> l(len), r(len);
+            const float * a = (swap ? mix.r : mix.l).data() + ch.start, * b = (swap ? mix.l : mix.r).data() + ch.start;
             for (size_t i = 0; i < len; i++) {
-                const float a = res.mix.samples[2 * (ch.start + i)], b = res.mix.samples[2 * (ch.start + i) + 1];
-                l[i] = sign * (swap ? b : a);
-                r[i] = sign * (swap ? a : b);
+                l[i] = sign * a[i];
+                r[i] = sign * b[i];
             }
-            std::vector<std::vector<float>> yl, yr;
-            run_chunk(model, stft, plan, l, r, yl, yr, progress);
-            const float w = sign / float(opt.passes);
+            run_chunk(model, stft, plan, l, r, yl, yr, worker_progress);
+            const float w = sign / float(passes);
             for (size_t o = 0; o < no; o++) {
-                const std::vector<float> & a = swap ? yr[o] : yl[o];
-                const std::vector<float> & b = swap ? yl[o] : yr[o];
+                const std::vector<float> & ol = swap ? yr[o] : yl[o], & orr = swap ? yl[o] : yr[o];
+                float * d = y[o].data();
                 for (size_t i = 0; i < len; i++) {
-                    acc_l[o][ch.start + i] += w * fade[i] * a[i];
-                    acc_r[o][ch.start + i] += w * fade[i] * b[i];
+                    d[2 * i] += w * ol[i];
+                    d[2 * i + 1] += w * orr[i];
                 }
             }
+            std::lock_guard<std::mutex> lock(mu);
+            passes_done[c]++;
+            units++;
         }
+        return y;
+    };
+    auto worker = [&] {
+        while (true) {
+            size_t c;
+            {
+                std::unique_lock<std::mutex> lock(mu);
+                cv.wait(lock, [&] { return abort.load() || next >= nc || next < consumed + window; });
+                if (abort || next >= nc) return;
+                c = next++;
+            }
+            try {
+                auto y = separate_chunk(c);
+                std::lock_guard<std::mutex> lock(mu);
+                done[c] = std::move(y);
+                ready[c] = 1;
+                cv.notify_all();
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(mu);
+                if (!error) error = std::current_exception();
+                abort = true;
+                cv.notify_all();
+                return;
+            }
+        }
+    };
+    std::vector<std::thread> pool;
+    struct Joiner {
+        std::mutex & mu;
+        std::condition_variable & cv;
+        std::atomic<bool> & abort;
+        std::vector<std::thread> & pool;
+        ~Joiner() {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                abort = true;
+                cv.notify_all();
+            }
+            for (auto & t : pool) t.join();
+        }
+    } joiner{mu, cv, abort, pool};
+    for (int t = 0; t < sum.threads; t++) pool.emplace_back(worker);
+
+    // Crossfade weights: a linear ramp over the overlap at each inner chunk edge. They are
+    // normalised by their sum, so the stems sum to the mix wherever the chunks overlap.
+    const double ramp = double(overlap);
+    auto weight = [&](size_t c, size_t i, size_t len) {
+        double w = 1.0;
+        if (c > 0) w = std::min(w, (double(i) + 0.5) / ramp);
+        if (c + 1 < nc) w = std::min(w, (double(len - i) - 0.5) / ramp);
+        return float(w);
+    };
+    std::vector<std::vector<float>> acc(no), out(no);  // acc: interleaved, from frame `base`
+    std::vector<float> wsum;
+    size_t base = 0;
+    char stage[64];
+    int last_c = -1, last_p = -1;
+    auto report = [&](size_t c) {
+        int p;
+        size_t u;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            p = std::min(passes_done[c], passes - 1);
+            u = units;
+        }
+        progress.check();
+        if (int(c) == last_c && p == last_p) return;
+        last_c = int(c);
+        last_p = p;
+        std::snprintf(stage, sizeof stage, "chunk %zu/%zu, pass %d/%d", c + 1, nc, p + 1, passes);
+        progress.set(stage, 0.05 + 0.9 * double(u) / double(nc * size_t(passes)));
+    };
+
+    for (size_t c = 0; c < nc; c++) {
+        report(c);
+        std::vector<std::vector<float>> y;
+        {
+            std::unique_lock<std::mutex> lock(mu);
+            while (!ready[c] && !error) {
+                cv.wait_for(lock, std::chrono::milliseconds(50));
+                if (ready[c] || error) break;
+                lock.unlock();
+                report(c);
+                lock.lock();
+            }
+            if (error) std::rethrow_exception(error);
+            y = std::move(done[c]);
+            consumed = c + 1;
+            cv.notify_all();
+        }
+        const Chunk ch = chunks[c];
+        const size_t len = ch.end - ch.start, off = ch.start - base;
+        if (wsum.size() < off + len) {
+            wsum.resize(off + len, 0.f);
+            for (auto & v : acc) v.resize(2 * (off + len), 0.f);
+        }
+        for (size_t i = 0; i < len; i++) {
+            const float w = weight(c, i, len);
+            wsum[off + i] += w;
+            for (size_t o = 0; o < no; o++) {
+                acc[o][2 * (off + i)] += w * y[o][2 * i];
+                acc[o][2 * (off + i) + 1] += w * y[o][2 * i + 1];
+            }
+        }
+        y.clear();
+        // Everything before the next chunk's start is final.
+        const size_t until = c + 1 < nc ? chunks[c + 1].start : n, count = until - base;
+        for (size_t o = 0; o < no; o++) {
+            out[o].resize(2 * count);
+            float peak = sum.peaks[o];
+            for (size_t k = 0; k < count; k++) {
+                const float a = acc[o][2 * k] / wsum[k], b = acc[o][2 * k + 1] / wsum[k];
+                out[o][2 * k] = a;
+                out[o][2 * k + 1] = b;
+                peak = std::max(peak, std::max(std::fabs(a), std::fabs(b)));
+            }
+            sum.peaks[o] = peak;
+            acc[o].erase(acc[o].begin(), acc[o].begin() + std::ptrdiff_t(2 * count));
+        }
+        wsum.erase(wsum.begin(), wsum.begin() + std::ptrdiff_t(count));
+        if (sink) sink(base, count, out);
+        base = until;
     }
-    progress.step("stems", 0.96);
+    return sum;
+}
+
+} // namespace
+
+Summary separate_stream(const Stereo & mix, const Model & model, const Options & opt, const StemSink & sink,
+                        const Progress & progress) {
+    try {
+        Summary sum = run_pipeline(mix, model, opt, sink, progress);
+        release_free_memory();
+        return sum;
+    } catch (...) {
+        release_free_memory();
+        throw;
+    }
+}
+
+Result separate(const Audio & audio, const Model & model, const Options & opt, const Progress & progress) {
+    const size_t no = plan_stems(model.info(), opt.stems).outputs.size();
+    const Stereo mix = to_stereo_44k(audio, progress);
+    const size_t n = mix.frames();
+    Result res;
     res.stems.resize(no);
-    for (size_t o = 0; o < no; o++) {
-        Audio & s = res.stems[o];
+    for (Audio & s : res.stems) {
         s.sample_rate = kSampleRate;
         s.channels = 2;
-        s.samples.resize(2 * n);
-        for (size_t i = 0; i < n; i++) {
-            s.samples[2 * i] = acc_l[o][i];
-            s.samples[2 * i + 1] = acc_r[o][i];
-        }
+        s.samples.assign(2 * n, 0.f);
+    }
+    static_cast<Summary &>(res) = separate_stream(
+        mix, model, opt,
+        [&](size_t start, size_t count, const std::vector<std::vector<float>> & stems) {
+            for (size_t o = 0; o < no; o++) std::copy(stems[o].begin(), stems[o].begin() + std::ptrdiff_t(2 * count), res.stems[o].samples.begin() + std::ptrdiff_t(2 * start));
+        },
+        progress);
+    res.mix.sample_rate = kSampleRate;
+    res.mix.channels = 2;
+    res.mix.samples.resize(2 * n);
+    for (size_t i = 0; i < n; i++) {
+        res.mix.samples[2 * i] = mix.l[i];
+        res.mix.samples[2 * i + 1] = mix.r[i];
     }
     return res;
 }
+
+// ---------------------------------------------------------------------------
+// WAV in pieces
+// ---------------------------------------------------------------------------
+
+namespace {
+
+int bytes_per_sample(backtrack::WavFormat f) {
+    return f == backtrack::WavFormat::pcm16 ? 2 : f == backtrack::WavFormat::pcm24 ? 3 : 4;
+}
+
+void put_u16(std::vector<uint8_t> & b, uint32_t v) {
+    b.push_back(uint8_t(v));
+    b.push_back(uint8_t(v >> 8));
+}
+
+void put_u32(std::vector<uint8_t> & b, uint32_t v) {
+    put_u16(b, v & 0xffff);
+    put_u16(b, v >> 16);
+}
+
+} // namespace
+
+std::vector<uint8_t> wav_header(size_t frames, backtrack::WavFormat format) {
+    const uint32_t bps = uint32_t(bytes_per_sample(format)), channels = 2;
+    if (frames > (0xffffffffull - 36) / (channels * bps)) throw BadInput("the stems are too long for a WAV file");
+    const uint32_t data_bytes = uint32_t(frames * channels * bps);
+    std::vector<uint8_t> b;
+    b.insert(b.end(), {'R', 'I', 'F', 'F'});
+    put_u32(b, 36 + data_bytes);
+    b.insert(b.end(), {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '});
+    put_u32(b, 16);
+    put_u16(b, format == backtrack::WavFormat::float32 ? 3 : 1);
+    put_u16(b, channels);
+    put_u32(b, uint32_t(kSampleRate));
+    put_u32(b, uint32_t(kSampleRate) * channels * bps);
+    put_u16(b, channels * bps);
+    put_u16(b, bps * 8);
+    b.insert(b.end(), {'d', 'a', 't', 'a'});
+    put_u32(b, data_bytes);
+    return b;
+}
+
+size_t wav_size(size_t frames, backtrack::WavFormat format) { return 44 + frames * 2 * size_t(bytes_per_sample(format)); }
+
+void wav_append(std::vector<uint8_t> & b, const float * x, size_t count, backtrack::WavFormat format) {
+    const size_t at = b.size();
+    b.resize(at + count * size_t(bytes_per_sample(format)));
+    uint8_t * p = b.data() + at;
+    for (size_t i = 0; i < count; i++) {
+        if (format == backtrack::WavFormat::float32) {
+            uint32_t v;
+            std::memcpy(&v, &x[i], 4);
+            for (int k = 0; k < 4; k++) *p++ = uint8_t(v >> (8 * k));
+            continue;
+        }
+        const double c = std::max(-1.0, std::min(1.0, double(x[i])));
+        if (format == backtrack::WavFormat::pcm16) {
+            const uint16_t v = uint16_t(int16_t(std::lrint(c * 32767.0)));
+            *p++ = uint8_t(v);
+            *p++ = uint8_t(v >> 8);
+        } else {
+            const int32_t v = int32_t(std::lrint(c * 8388607.0));
+            *p++ = uint8_t(v);
+            *p++ = uint8_t(v >> 8);
+            *p++ = uint8_t(v >> 16);
+        }
+    }
+}
+
+bool clips(float peak, backtrack::WavFormat format) { return format != backtrack::WavFormat::float32 && peak > 1.f; }
 
 } // namespace explode
