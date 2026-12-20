@@ -21,7 +21,6 @@
 #include <iterator>
 #include <map>
 #include <sstream>
-#include <thread>
 
 namespace fs = std::filesystem;
 using backtrack::BadInput;
@@ -58,6 +57,7 @@ transcribe:
   --hcqt FILE           also write the front end's output (float32 .npy, [harmonics, frames, bins])
   --onset-threshold X   0..1 (default 0.5)
   --frame-threshold X   0..1 (default 0.5)
+  --max-seconds S       longest input accepted (default 3600; transcribe and serve)
 
 models and devices (transcribe and serve):
   --model ID|FILE       model id from `models`, a stem name, or a .gguf file
@@ -71,7 +71,8 @@ serve:
   --port N              port (default 8826)
   --api-key KEY         require "Authorization: Bearer KEY" (default: $BACKTRACK_API_KEY)
   --allow-origin URL    CORS origin, repeatable, replaces the Song Deck defaults; "*" = any
-  --allow-host NAME     extra Host header name accepted while bound to loopback
+  --allow-host NAME     extra Host header name accepted without --api-key (DNS-rebinding
+                        protection; this machine's names and addresses are always accepted)
   --max-body-mb N       largest request body (default 512)
   --max-queue N         jobs that may wait behind the running one (default 4)
   --quiet               no per-request log lines
@@ -88,15 +89,32 @@ make-placeholder:
 )";
 
 std::atomic<bool> g_interrupted{false};
-backtrack::http::BridgeServer * g_server = nullptr;
 
-void on_signal(int) {
+// Only flags: a signal handler may not lock or call into the server (the
+// server's own thread notices request_stop() and stops it).
+extern "C" void on_signal(int) {
     g_interrupted = true;
-    if (g_server) g_server->stop();
+    backtrack::http::request_stop();
 }
 
+const std::vector<std::string> kFlags = {"--pitch-bends", "--quiet", "--help", "--version", "--watch-stdin"};
+// Every option that takes a value, whichever command reads it (`models --json` is the one
+// flag that is also an option: a flag there, a file elsewhere).
+const std::vector<std::string> kOptions = {
+    "--stem", "--key", "--tempo", "--chords", "--program", "--output", "--json", "--activations", "--hcqt",
+    "--onset-threshold", "--frame-threshold", "--max-seconds", "--model", "--models-dir", "--device", "--threads",
+    "--host", "--port", "--api-key", "--allow-origin", "--allow-host", "--max-body-mb", "--max-queue",
+    "--kind", "--init", "--seed", "--head"};
+
 Args parse_args(int argc, char ** argv, int first) {
-    return backtrack::cli::parse_args(argc, argv, first, {"--pitch-bends", "--quiet", "--help", "-h", "--version"});
+    return backtrack::cli::parse_args(argc, argv, first, kFlags, kOptions);
+}
+
+double max_seconds(const Args & a) {
+    if (!a.opts.count("--max-seconds")) return backtrack::kDefaultMaxSeconds;
+    double v = to_number(a.get("--max-seconds"), "--max-seconds");
+    if (!(v > 0) || v > 86400) throw BadInput("--max-seconds must be more than 0 and at most 86400 (24 hours)");
+    return v;
 }
 
 std::vector<std::string> model_dirs(const Args & a, const char * argv0) {
@@ -127,7 +145,7 @@ std::unique_ptr<surveil::Registry> make_registry(const Args & a, const char * ar
         files.push_back(requested);
         requested = fs::path(requested).stem().string();
     }
-    int threads = a.opts.count("--threads") ? int(to_number(a.get("--threads"), "--threads")) : 0;
+    int threads = a.opts.count("--threads") ? int(backtrack::cli::to_count(a.get("--threads"), "--threads", 0, 1024)) : 0;
     return std::make_unique<surveil::Registry>(a.get("--device"), threads, model_dirs(a, argv0), files);
 }
 
@@ -174,11 +192,11 @@ int cmd_transcribe(const Args & a, const char * argv0) {
         std::fprintf(stderr, "\r%-10s %3d%%", stage, pct);
         std::fflush(stderr);
     };
-    backtrack::Audio audio = backtrack::load_audio_file(input);
+    backtrack::Audio audio = backtrack::load_audio_file(input, max_seconds(a));
     const std::string act_out = a.get("--activations"), hcqt_out = a.get("--hcqt");
     surveil::Activations act;
     backtrack::Hcqt hcqt;
-    surveil::Result r = surveil::transcribe(audio, model, opt, progress, act_out.empty() ? nullptr : &act,
+    surveil::Result r = surveil::transcribe(std::move(audio), model, opt, progress, act_out.empty() ? nullptr : &act,
                                             hcqt_out.empty() ? nullptr : &hcqt);
     if (stderr_is_terminal()) std::fprintf(stderr, "\r%-16s\r", "");
 
@@ -195,8 +213,10 @@ int cmd_transcribe(const Args & a, const char * argv0) {
     }
     if (!hcqt_out.empty()) write_file(hcqt_out, surveil::hcqt_npy(hcqt));
 
+    // "model placeholder", "model random (placeholder)": say placeholder once.
+    const bool say_placeholder = model.spec().placeholder && r.model.find("placeholder") == std::string::npos;
     std::fprintf(stderr, "%zu notes from %.1f s of %s (model %s%s, device %s)", r.notes.size(), r.seconds, opt.source.c_str(),
-                 r.model.c_str(), model.spec().placeholder ? ", placeholder" : "", registry->device_name().c_str());
+                 r.model.c_str(), say_placeholder ? " (placeholder)" : "", registry->device_name().c_str());
     if (r.tempo) std::fprintf(stderr, ", tempo %.1f", *r.tempo);
     if (r.key) std::fprintf(stderr, ", key %s", r.key->c_str());
     std::fprintf(stderr, "\n");
@@ -235,7 +255,7 @@ int cmd_devices() {
 int cmd_make_placeholder(const Args & a) {
     std::string out = a.get("--output");
     if (out.empty()) throw BadInput("make-placeholder needs -o FILE.gguf");
-    uint64_t seed = a.opts.count("--seed") ? uint64_t(to_number(a.get("--seed"), "--seed")) : 0;
+    uint64_t seed = a.opts.count("--seed") ? uint64_t(backtrack::cli::to_count(a.get("--seed"), "--seed", 0, 1LL << 53)) : 0;
     auto f = surveil::make_placeholder(a.get("--kind", "pitched"), a.get("--init", "wired"), seed, a.get("--head", "shared"));
     if (!f->save(out)) throw BadInput("cannot write " + out);
     std::fprintf(stderr, "wrote %s\n", out.c_str());
@@ -245,19 +265,23 @@ int cmd_make_placeholder(const Args & a) {
 int cmd_serve(const Args & a, const char * argv0, bool open_page = false) {
     std::string requested;
     auto registry = make_registry(a, argv0, requested);
-    const std::string default_model = requested;
-    if (!default_model.empty()) registry->get(registry->choose(default_model, "mix"));  // fail fast on a bad --model
+    // --model is the default for the sources it transcribes; other sources get their usual
+    // model (a drum model given with --model does not take over bass requests).
+    const std::string default_model = requested.empty() ? "" : registry->choose(requested, "mix");
+    if (!default_model.empty()) registry->get(default_model);  // fail fast on a bad --model
+    const double limit_seconds = max_seconds(a);
 
     backtrack::http::ServerOptions so;
     so.host = a.get("--host", "127.0.0.1");
-    so.port = int(to_number(a.get("--port", std::to_string(surveil::kDefaultPort)), "--port"));
+    so.port = int(backtrack::cli::to_count(a.get("--port", std::to_string(surveil::kDefaultPort)), "--port", 0, 65535));
     so.token = a.get("--api-key");
     if (so.token.empty())
         if (const char * env = std::getenv("BACKTRACK_API_KEY")) so.token = env;
     if (a.opts.count("--allow-origin")) so.cors_origins = a.all("--allow-origin");
     so.allow_hosts = a.all("--allow-host");
-    if (a.opts.count("--max-body-mb")) so.max_body_bytes = size_t(to_number(a.get("--max-body-mb"), "--max-body-mb")) << 20;
-    if (a.opts.count("--max-queue")) so.max_queue = int(to_number(a.get("--max-queue"), "--max-queue"));
+    if (a.opts.count("--max-body-mb"))
+        so.max_body_bytes = size_t(backtrack::cli::to_count(a.get("--max-body-mb"), "--max-body-mb", 1, 1 << 20)) << 20;
+    if (a.opts.count("--max-queue")) so.max_queue = int(backtrack::cli::to_count(a.get("--max-queue"), "--max-queue", 0, 1000));
     so.name = surveil::kAppName;
     so.app = "surveil";
     so.role = "transcription";
@@ -266,24 +290,22 @@ int cmd_serve(const Args & a, const char * argv0, bool open_page = false) {
         so.page.push_back({f.path, f.type, std::string(reinterpret_cast<const char *>(f.data), f.size)});
     so.theme = "wiretap";
     so.quiet = a.flag("--quiet");
-    const bool watch_stdin = a.flag("--watch-stdin");
-    so.on_listening = [open_page, watch_stdin](int port) {
+    so.watch_stdin = a.flag("--watch-stdin");
+    surveil::Registry & reg = *registry;
+    const std::string shown_host = so.host.find(':') != std::string::npos ? "[" + so.host + "]" : so.host;
+    so.on_listening = [&reg, open_page, shown_host, token = !so.token.empty()](int port) {
+        std::fprintf(stderr, "%s %s on http://%s:%d (device %s, %zu models)%s\n", surveil::kAppName, backtrack::version(),
+                     shown_host.c_str(), port, reg.device_name().c_str(), reg.entries().size(), token ? ", API key required" : "");
         if (open_page) open_in_browser("http://127.0.0.1:" + std::to_string(port) + "/");
-        // The desktop apps hold a pipe to our stdin; when they go, so do we (even if they crash).
-        if (watch_stdin)
-            std::thread([] {
-                while (std::fgetc(stdin) != EOF) {}
-                on_signal(0);
-            }).detach();
     };
     bool loopback = so.host == "127.0.0.1" || so.host == "localhost" || so.host == "::1";
     if (!loopback && so.token.empty())
-        std::fprintf(stderr, "warning: listening on %s without --api-key; anyone who can reach it can use it\n", so.host.c_str());
+        std::fprintf(stderr, "warning: listening on %s without --api-key; anyone on your network who can reach it can use it\n",
+                     so.host.c_str());
 
     backtrack::http::BridgeServer server(so);
-    surveil::Registry & reg = *registry;
 
-    server.get("/info", [&reg]() {
+    server.get("/info", [&reg, limit_seconds]() {
         json models = json::array();
         for (const auto & e : reg.entries()) models.push_back(model_json(e));
         return json{{"name", surveil::kAppName},
@@ -294,13 +316,13 @@ int cmd_serve(const Args & a, const char * argv0, bool open_page = false) {
                     {"sources", surveil::known_sources()},
                     {"device", reg.device_name()},
                     {"pitch_bends", true},
+                    {"max_seconds", limit_seconds},
                     {"context", {"key", "tempo", "chords", "program", "pitch_range", "monophonic"}},
                     {"capabilities", {"AUDIO_TRANSCRIPTION", "AUDIO_TO_MIDI"}}};
     });
 
-    server.job("/transcribe", [&reg, default_model](const json & body) -> backtrack::http::BridgeServer::Work {
+    server.job("/transcribe", [&reg, default_model, limit_seconds](json & body) -> backtrack::http::BridgeServer::Work {
         using namespace backtrack::http;
-        std::string audio_b64 = req_string(body, "audio_base64", true);
         surveil::PickOptions opt;
         opt.source = req_string(body, "source", false, "mix");
         const auto & srcs = surveil::known_sources();
@@ -309,28 +331,28 @@ int cmd_serve(const Args & a, const char * argv0, bool open_page = false) {
         opt.pitch_bends = req_bool(body, "pitch_bends", false);
         if (const json * ctx = field(body, "context")) opt.context = surveil::parse_context(*ctx);
         bool include_midi = req_bool(body, "include_midi", false);
-        std::string id = reg.choose(req_string(body, "model", false, default_model), opt.source);
-        std::vector<uint8_t> bytes = backtrack::base64_decode(audio_b64);
+        std::string id;
+        if (field(body, "model")) id = reg.choose(req_string(body, "model"), opt.source);
+        else if (!default_model.empty() && reg.covers(default_model, opt.source)) id = default_model;
+        else id = reg.choose("", opt.source);
+        // The audio last, moved out of the body: the body's JSON is freed when this returns.
+        std::vector<uint8_t> bytes = backtrack::base64_decode(take_string(body, "audio_base64", true));
         if (bytes.empty()) throw BadInput("'audio_base64' is empty");
-        return [&reg, id, opt, include_midi, bytes = std::move(bytes)](JobContext & job) {
+        return [&reg, id, opt, include_midi, limit_seconds, bytes = std::move(bytes)](JobContext & job) mutable {
             job.progress.step("decode", 0.0);
-            backtrack::Audio audio = backtrack::decode_audio(bytes.data(), bytes.size());
+            backtrack::Audio audio = backtrack::decode_audio(bytes.data(), bytes.size(), limit_seconds);
+            std::vector<uint8_t>().swap(bytes);  // decoded: the encoded bytes are not needed again
             const surveil::Model & model = reg.get(id);
-            surveil::Result r = surveil::transcribe(audio, model, opt, job.progress);
+            surveil::Result r = surveil::transcribe(std::move(audio), model, opt, job.progress);
             json out = surveil::result_json(r, opt.pitch_bends);
             if (include_midi) out["midi_base64"] = backtrack::base64_encode(surveil::result_midi(r, opt));
             return out;
         };
     });
 
-    g_server = &server;
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
-    std::fprintf(stderr, "%s %s on http://%s:%d (device %s, %zu models)%s\n", surveil::kAppName, backtrack::version(),
-                 so.host.find(':') != std::string::npos ? ("[" + so.host + "]").c_str() : so.host.c_str(), so.port,
-                 reg.device_name().c_str(), reg.entries().size(), so.token.empty() ? "" : ", API key required");
     bool ok = server.listen();
-    g_server = nullptr;
     if (!ok && !g_interrupted) {
         std::fprintf(stderr, "error: cannot listen on %s:%d\n", so.host.c_str(), so.port);
         return 1;
@@ -363,10 +385,11 @@ int run(int argc, char ** argv, bool double_click) {
             return 0;
         }
         for (const std::string & f : a.flags) {
-            static const std::vector<std::string> kKnown = {"--pitch-bends", "--quiet", "--help", "--version", "--watch-stdin"};
-            bool known = std::find(kKnown.begin(), kKnown.end(), f) != kKnown.end() || (cmd == "models" && f == "--json");
+            bool known = std::find(kFlags.begin(), kFlags.end(), f) != kFlags.end() || (cmd == "models" && f == "--json");
             if (!known) throw BadInput(f + " needs a value");
         }
+        if (cmd != "transcribe" && sub && !a.positional.empty())
+            throw BadInput("unexpected argument '" + a.positional[0] + "' for " + cmd + " (see --help)");
         if (cmd == "serve") return cmd_serve(a, argv[0]);
         if (cmd == "models") return cmd_models(a, argv[0]);
         if (cmd == "devices") return cmd_devices();
@@ -383,6 +406,7 @@ int run(int argc, char ** argv, bool double_click) {
 }
 
 int main(int argc, char ** argv) {
+    backtrack::cli::require_cpu_features();
     const bool double_click = argc == 1 && started_by_double_click();
     int rc = run(argc, argv, double_click);
     if (double_click && rc != 0) {

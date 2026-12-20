@@ -62,14 +62,20 @@ Stems are 44.1 kHz stereo and sum to the input (as 44.1 kHz stereo).
 )";
 
 std::atomic<bool> g_interrupted{false};
-backtrack::http::BridgeServer * g_server = nullptr;
 
-void on_signal(int) {
+// Only flags: a signal handler may not lock or call into the server (the
+// server's own thread notices request_stop() and stops it).
+extern "C" void on_signal(int) {
     g_interrupted = true;
-    if (g_server) g_server->stop();
+    backtrack::http::request_stop();
 }
 
 const std::vector<std::string> kFlags = {"--augment", "--quiet", "--help", "--version", "--watch-stdin"};
+// Every option that takes a value (`models --json` is a flag there, a file elsewhere); any
+// other option is an error.
+const std::vector<std::string> kOptions = {"--stems", "--passes", "--format", "--output", "--json", "--chunk", "--model",
+                                           "--host", "--port", "--api-key", "--allow-origin", "--allow-host",
+                                           "--max-body-mb", "--max-queue"};
 
 backtrack::WavFormat parse_format(const std::string & f) {
     if (f == "pcm16" || f == "16") return backtrack::WavFormat::pcm16;
@@ -200,14 +206,9 @@ int cmd_serve(const Args & a, bool open_page = false) {
         so.page.push_back({f.path, f.type, std::string(reinterpret_cast<const char *>(f.data), f.size)});
     so.theme = "blast-zone";
     so.quiet = a.flag("--quiet");
-    const bool watch_stdin = a.flag("--watch-stdin");
-    so.on_listening = [open_page, watch_stdin](int port) {
+    so.watch_stdin = a.flag("--watch-stdin");  // the server's own watcher: reads fd 0, not stdin's FILE
+    so.on_listening = [open_page](int port) {
         if (open_page) backtrack::cli::open_in_browser("http://127.0.0.1:" + std::to_string(port) + "/");
-        if (watch_stdin)
-            std::thread([] {
-                while (std::fgetc(stdin) != EOF) {}
-                on_signal(0);
-            }).detach();
     };
     bool loopback = so.host == "127.0.0.1" || so.host == "localhost" || so.host == "::1";
     if (!loopback && so.token.empty())
@@ -268,14 +269,12 @@ int cmd_serve(const Args & a, bool open_page = false) {
         };
     });
 
-    g_server = &server;
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
     std::fprintf(stderr, "%s %s on http://%s:%d (%zu models)%s\n", explode::kAppName, backtrack::version(),
                  so.host.find(':') != std::string::npos ? ("[" + so.host + "]").c_str() : so.host.c_str(), so.port,
                  registry->models().size(), so.token.empty() ? "" : ", API key required");
     bool ok = server.listen();
-    g_server = nullptr;
     if (!ok && !g_interrupted) {
         std::fprintf(stderr, "error: cannot listen on %s:%d\n", so.host.c_str(), so.port);
         return 1;
@@ -302,7 +301,7 @@ int run(int argc, char ** argv, bool double_click) {
             return 0;
         }
         const bool sub = cmd == "serve" || cmd == "models" || cmd == "separate";
-        Args a = backtrack::cli::parse_args(argc, argv, sub ? 2 : 1, kFlags);
+        Args a = backtrack::cli::parse_args(argc, argv, sub ? 2 : 1, kFlags, kOptions);
         if (a.flag("--help")) {
             std::fputs(kUsage, stdout);
             return 0;
@@ -325,6 +324,7 @@ int run(int argc, char ** argv, bool double_click) {
 }
 
 int main(int argc, char ** argv) {
+    backtrack::cli::require_cpu_features();
     const bool double_click = argc == 1 && backtrack::cli::started_by_double_click();
     int rc = run(argc, argv, double_click);
     if (double_click && rc != 0) {
