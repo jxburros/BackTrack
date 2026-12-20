@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <numeric>
 
 #define DR_WAV_IMPLEMENTATION
@@ -29,19 +30,52 @@ bool starts_with(const uint8_t * d, size_t n, const char * magic) {
     return n >= m && std::memcmp(d, magic, m) == 0;
 }
 
+constexpr long kMinRate = 4000, kMaxRate = 384000;
+constexpr double kMinSeconds = 0.01;
+
 bool looks_like_mp3(const uint8_t * d, size_t n) {
     if (starts_with(d, n, "ID3")) return true;
     // MPEG audio frame sync: 11 set bits, a valid layer.
     return n >= 2 && d[0] == 0xff && (d[1] & 0xe0) == 0xe0 && (d[1] & 0x06) != 0;
 }
 
-void check_decoded(const Audio & a, double max_seconds) {
-    if (a.channels <= 0 || a.sample_rate <= 0 || a.samples.empty())
-        throw BadInput("the audio contains no samples");
-    if (a.sample_rate < 4000 || a.sample_rate > 384000)
-        throw BadInput("unsupported sample rate " + std::to_string(a.sample_rate));
-    if (a.seconds() > max_seconds)
-        throw BadInput("the audio is longer than the " + std::to_string(int(max_seconds)) + " s limit");
+void check_rate(long rate, long channels, int max_channels) {
+    if (channels <= 0 || channels > max_channels) throw BadInput("unsupported channel count " + std::to_string(channels));
+    if (rate < kMinRate || rate > kMaxRate) throw BadInput("unsupported sample rate " + std::to_string(rate));
+}
+
+std::string too_long(double max_seconds) {
+    return "the audio is longer than the " + std::to_string(long(std::floor(max_seconds))) + " s limit";
+}
+
+// The most frames max_seconds allows at this rate.
+uint64_t frame_limit(double max_seconds, int rate) {
+    if (!(max_seconds > 0)) throw BadInput("the duration limit must be positive");
+    return uint64_t(std::min(max_seconds, 1e7) * rate);
+}
+
+// Decodes block by block into a.samples, up to `limit` frames: the buffer only grows to what the
+// data actually holds, so a header that overstates the length (an RF64 ds64 chunk, a FLAC
+// STREAMINFO or an MP3 Xing tag can claim anything) costs nothing. `hint` is the expected frame
+// count, already bounded by the input's size, to reserve once. Throws when there is more than
+// `limit` frames of audio.
+template <class Read> void read_blocks(Audio & a, uint64_t hint, uint64_t limit, double max_seconds, Read read) {
+    const size_t ch = size_t(a.channels);
+    constexpr uint64_t kBlock = 1 << 16;
+    std::vector<float> & s = a.samples;
+    s.reserve(size_t(std::min(hint, limit + 1)) * ch);
+    uint64_t total = 0;
+    for (;;) {
+        const uint64_t want = std::min(kBlock, limit + 1 - total);
+        if (want == 0) break;
+        s.resize(size_t(total + want) * ch);
+        const uint64_t got = std::min<uint64_t>(want, read(want, s.data() + total * ch));
+        total += got;
+        s.resize(size_t(total) * ch);
+        if (got < want) break;
+    }
+    if (total > limit) throw BadInput(too_long(max_seconds));
+    if (s.capacity() > 2 * s.size() + (size_t(1) << 20)) s.shrink_to_fit();  // the hint was far too big
 }
 
 } // namespace
@@ -52,42 +86,67 @@ Audio decode_audio(const uint8_t * data, size_t size, double max_seconds) {
     if (starts_with(data, size, "RIFF") || starts_with(data, size, "RF64") || starts_with(data, size, "riff")) {
         drwav wav;
         if (!drwav_init_memory(&wav, data, size, nullptr)) throw BadInput("unreadable WAV file");
-        if (wav.channels == 0 || wav.channels > 64) {
+        try {
+            check_rate(long(wav.sampleRate), long(wav.channels), 64);
+            a.sample_rate = int(wav.sampleRate);
+            a.channels = int(wav.channels);
+            const uint64_t limit = frame_limit(max_seconds, a.sample_rate);
+            // The frames the data chunk can hold, from the bytes actually present (at the
+            // format's bits per sample; ADPCM's 4 bits included): the header's own count can
+            // be anything.
+            const uint64_t pos = wav.dataChunkDataPos;
+            const uint64_t present = pos < size ? std::min<uint64_t>(wav.dataChunkDataSize, size - pos) : 0;
+            const uint64_t bits = std::max<uint64_t>(1, wav.bitsPerSample) * wav.channels;
+            const uint64_t frames = std::min<uint64_t>(wav.totalPCMFrameCount, present * 8 / bits);
+            if (frames > limit) throw BadInput(too_long(max_seconds));
+            read_blocks(a, frames, limit, max_seconds,
+                        [&](uint64_t n, float * out) { return drwav_read_pcm_frames_f32(&wav, n, out); });
+        } catch (...) {
             drwav_uninit(&wav);
-            throw BadInput("unsupported WAV channel count");
+            throw;
         }
-        if (wav.sampleRate && double(wav.totalPCMFrameCount) / wav.sampleRate > max_seconds) {
-            drwav_uninit(&wav);
-            throw BadInput("the audio is longer than the " + std::to_string(int(max_seconds)) + " s limit");
-        }
-        a.sample_rate = int(wav.sampleRate);
-        a.channels = int(wav.channels);
-        a.samples.resize(size_t(wav.totalPCMFrameCount) * wav.channels);
-        drwav_uint64 got = drwav_read_pcm_frames_f32(&wav, wav.totalPCMFrameCount, a.samples.data());
-        a.samples.resize(size_t(got) * wav.channels);
         drwav_uninit(&wav);
     } else if (starts_with(data, size, "fLaC")) {
-        unsigned int channels = 0, rate = 0;
-        drflac_uint64 frames = 0;
-        float * pcm = drflac_open_memory_and_read_pcm_frames_f32(data, size, &channels, &rate, &frames, nullptr);
-        if (!pcm) throw BadInput("unreadable FLAC file");
-        a.sample_rate = int(rate);
-        a.channels = int(channels);
-        a.samples.assign(pcm, pcm + size_t(frames) * channels);
-        drflac_free(pcm, nullptr);
+        drflac * flac = drflac_open_memory(data, size, nullptr);
+        if (!flac) throw BadInput("unreadable FLAC file");
+        try {
+            check_rate(long(flac->sampleRate), long(flac->channels), 8);
+            a.sample_rate = int(flac->sampleRate);
+            a.channels = int(flac->channels);
+            const uint64_t limit = frame_limit(max_seconds, a.sample_rate);
+            // STREAMINFO's total (0 when unknown) says how long the file claims to be.
+            if (flac->totalPCMFrameCount > limit) throw BadInput(too_long(max_seconds));
+            const uint64_t hint = std::min<uint64_t>(flac->totalPCMFrameCount, uint64_t(size) * 4);
+            read_blocks(a, hint, limit, max_seconds,
+                        [&](uint64_t n, float * out) { return drflac_read_pcm_frames_f32(flac, n, out); });
+        } catch (...) {
+            drflac_close(flac);
+            throw;
+        }
+        drflac_close(flac);
     } else if (looks_like_mp3(data, size)) {
-        drmp3_config cfg{};
-        drmp3_uint64 frames = 0;
-        float * pcm = drmp3_open_memory_and_read_pcm_frames_f32(data, size, &cfg, &frames, nullptr);
-        if (!pcm) throw BadInput("unreadable MP3 file");
-        a.sample_rate = int(cfg.sampleRate);
-        a.channels = int(cfg.channels);
-        a.samples.assign(pcm, pcm + size_t(frames) * cfg.channels);
-        drmp3_free(pcm, nullptr);
+        // drmp3 is large (it holds a frame of samples); keep it off the stack.
+        auto mp3 = std::make_unique<drmp3>();
+        if (!drmp3_init_memory(mp3.get(), data, size, nullptr)) throw BadInput("unreadable MP3 file");
+        try {
+            check_rate(long(mp3->sampleRate), long(mp3->channels), 2);
+            a.sample_rate = int(mp3->sampleRate);
+            a.channels = int(mp3->channels);
+            const uint64_t limit = frame_limit(max_seconds, a.sample_rate);
+            // A Xing/Info tag's frame count, if any, is only a hint: it is not checked against the data.
+            const uint64_t hint = mp3->totalPCMFrameCount == DRMP3_UINT64_MAX ? 0 : std::min<uint64_t>(mp3->totalPCMFrameCount, uint64_t(size) * 8);
+            read_blocks(a, hint, limit, max_seconds,
+                        [&](uint64_t n, float * out) { return drmp3_read_pcm_frames_f32(mp3.get(), n, out); });
+        } catch (...) {
+            drmp3_uninit(mp3.get());
+            throw;
+        }
+        drmp3_uninit(mp3.get());
     } else {
         throw BadInput("unrecognised audio format (expected WAV, FLAC or MP3)");
     }
-    check_decoded(a, max_seconds);
+    if (a.samples.empty()) throw BadInput("the audio contains no samples");
+    if (a.seconds() < kMinSeconds) throw BadInput("the audio is too short (under 10 ms)");
     return a;
 }
 
@@ -111,6 +170,14 @@ std::vector<float> to_mono(const Audio & a) {
         for (int c = 0; c < a.channels; c++) s += a.samples[i * a.channels + c];
         out[i] = s * scale;
     }
+    return out;
+}
+
+std::vector<float> to_mono(Audio && a) {
+    std::vector<float> out;
+    if (a.channels == 1) out = std::move(a.samples);
+    else out = to_mono(static_cast<const Audio &>(a));
+    a.samples = std::vector<float>();
     return out;
 }
 

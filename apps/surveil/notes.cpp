@@ -41,24 +41,35 @@ bool onset_peak(const std::vector<float> & on, int outputs, int frames, int t, i
     return v >= prev && v > next;
 }
 
+int pitch_class(int pitch) { return ((pitch % 12) + 12) % 12; }
+
 // Context priors as a per-frame, per-pitch multiplier.
-std::vector<float> priors(const Activations & a, const ModelSpec & spec, const PickOptions & opt) {
+std::vector<float> priors(const Activations & a, const ModelSpec & spec, const PickOptions & opt, const backtrack::Progress & progress) {
     std::vector<float> w(size_t(a.frames) * a.outputs, 1.0f);
     const SongContext & ctx = opt.context;
     auto [lo, hi] = ctx.pitch_range ? *ctx.pitch_range : pitch_range(opt.source);
     for (int i = 0; i < a.outputs; i++) {
         int pitch = spec.pitch_min + i;
-        int pc = pitch % 12;
         float base = (pitch < lo || pitch > hi) ? 0.0f : 1.0f;
-        if (ctx.key && !ctx.key->scale[size_t(pc)]) base *= 0.7f;
+        if (ctx.key && !ctx.key->scale[size_t(pitch_class(pitch))]) base *= 0.7f;
         for (int t = 0; t < a.frames; t++) w[size_t(t) * a.outputs + i] = base;
     }
+    // Chord spans are clamped to the audio first (a span can say anything), and
+    // the work is checked for cancellation: it is chords x frames x pitches.
+    const double length = a.frame_rate > 0 ? a.frames / a.frame_rate : 0.0;
+    std::vector<char> outside(static_cast<size_t>(a.outputs));
     for (const ChordSpan & c : ctx.chords) {
-        int t0 = std::max(0, int(std::floor(c.start * a.frame_rate)));
-        int t1 = std::min(a.frames, int(std::ceil(c.end * a.frame_rate)));
-        for (int t = t0; t < t1; t++)
+        progress.check();
+        const double start = std::max(0.0, std::min(length, c.start)), end = std::max(0.0, std::min(length, c.end));
+        if (!(end > start)) continue;
+        const int t0 = std::max(0, int(std::floor(start * a.frame_rate)));
+        const int t1 = std::min(a.frames, int(std::ceil(end * a.frame_rate)));
+        for (int i = 0; i < a.outputs; i++) outside[size_t(i)] = !c.chord.tones[size_t(pitch_class(spec.pitch_min + i))];
+        for (int t = t0; t < t1; t++) {
+            if (((t - t0) & 4095) == 4095) progress.check();
             for (int i = 0; i < a.outputs; i++)
-                if (!c.chord.tones[size_t((spec.pitch_min + i) % 12)]) w[size_t(t) * a.outputs + i] *= 0.85f;
+                if (outside[size_t(i)]) w[size_t(t) * a.outputs + i] *= 0.85f;
+        }
     }
     return w;
 }
@@ -217,25 +228,55 @@ void drums(std::vector<Note> & out, const Activations & a, const ModelSpec & spe
     }
 }
 
+// Pulls note starts toward the 16th-note grid, but never to before the end
+// of the previous note of the same pitch: that would sound the pitch twice
+// at once (and in MIDI put a note-on before the earlier note's note-off).
 void snap_to_grid(std::vector<Note> & notes, double tempo, double min_len) {
     if (tempo <= 0) return;
     const double grid = 60.0 / tempo / 4;
     const double window = std::min(0.04, 0.3 * grid);
-    for (Note & n : notes) {
-        double g = std::round(n.start / grid) * grid;
-        if (std::fabs(n.start - g) <= window && n.end - g >= min_len) n.start = g;
+    std::vector<Note *> order;
+    for (Note & n : notes) order.push_back(&n);
+    std::sort(order.begin(), order.end(), [](const Note * x, const Note * y) {
+        return x->pitch != y->pitch ? x->pitch < y->pitch : x->start < y->start;
+    });
+    const Note * prev = nullptr;
+    for (Note * n : order) {
+        const double earliest = prev && prev->pitch == n->pitch ? prev->end : -1e300;
+        const double g = std::round(n->start / grid) * grid;
+        if (std::fabs(n->start - g) <= window && n->end - g >= min_len && g >= earliest - 1e-9) n->start = g;
+        prev = n;
     }
+}
+
+// Notes of one pitch never overlap: an earlier note ends where the next one
+// starts (drum hits closer than their 0.1 s length, say), and a second note
+// starting at the same moment is dropped.
+void separate_same_pitch(std::vector<Note> & notes) {
+    std::stable_sort(notes.begin(), notes.end(), [](const Note & x, const Note & y) {
+        return x.pitch != y.pitch ? x.pitch < y.pitch : x.start < y.start;
+    });
+    std::vector<Note> out;
+    out.reserve(notes.size());
+    for (Note & n : notes) {
+        if (!out.empty() && out.back().pitch == n.pitch && n.start < out.back().end) {
+            if (n.start <= out.back().start + 1e-9) continue;
+            out.back().end = n.start;
+        }
+        out.push_back(std::move(n));
+    }
+    notes.swap(out);
 }
 
 } // namespace
 
-std::vector<Note> pick_notes(const Activations & a, const ModelSpec & spec, const PickOptions & opt) {
+std::vector<Note> pick_notes(const Activations & a, const ModelSpec & spec, const PickOptions & opt, const backtrack::Progress & progress) {
     std::vector<Note> notes;
     const int min = std::max(1, int(std::lround(opt.min_note_seconds * a.frame_rate)));
     if (spec.kind == "drums") {
         drums(notes, a, spec, opt);
     } else {
-        std::vector<float> w = priors(a, spec, opt);
+        std::vector<float> w = priors(a, spec, opt, progress);
         std::vector<float> frame(a.note.size()), on(a.onset.size());
         for (size_t k = 0; k < w.size(); k++) {
             frame[k] = a.note[k] * w[k];
@@ -247,6 +288,7 @@ std::vector<Note> pick_notes(const Activations & a, const ModelSpec & spec, cons
         for (Note & n : notes) n.program = program;
     }
     if (opt.context.tempo) snap_to_grid(notes, *opt.context.tempo, opt.min_note_seconds);
+    separate_same_pitch(notes);
     std::sort(notes.begin(), notes.end(), [](const Note & x, const Note & y) {
         return x.start != y.start ? x.start < y.start : x.pitch < y.pitch;
     });

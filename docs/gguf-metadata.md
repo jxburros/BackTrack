@@ -44,6 +44,16 @@ changes.
 
 The front end these keys describe is in [front-end.md](./front-end.md).
 
+Every number is range-checked when the model loads, and a file outside these ranges is refused
+with a message naming the key (never a crash, a hang or an unbounded allocation):
+`audio.sample_rate` 4000 to 192000, `audio.hop` 16 to 8192, `audio.fmin` 1 to 20000,
+`audio.bins_per_semitone` 1 to 12, `audio.n_bins` a multiple of it with at most 128 pitches,
+`audio.top_fraction` 0.05 to 1, `audio.filter_scale` 0.01 to 4, `audio.harmonics` 1 to 16
+numbers from 1/16 to 16, `audio.pitch_min` 0 or more with the top output at most MIDI 127, and
+`audio.class_notes` MIDI notes 0 to 127 (one per class, at most 128). Whole-number keys must be
+whole numbers; a key of the wrong type (a string where a number belongs, a string array for
+`audio.harmonics`) is an error, not a silent default.
+
 ### Tensors
 
 Kernel shapes are ggml order, `[KW (frequency), KH (time), C_in, C_out]`; kernel sizes must be
