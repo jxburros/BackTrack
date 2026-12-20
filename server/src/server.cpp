@@ -379,7 +379,7 @@ BridgeServer::BridgeServer(ServerOptions options) : impl_(new Impl()) {
         auto serve = [&f](const httplib::Request &, httplib::Response & res) {
             if (f.path == "index.html")
                 res.set_header("Content-Security-Policy",
-                               "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                               "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
                                "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'");
             res.set_content(f.body, f.type);
         };
