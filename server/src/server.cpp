@@ -165,9 +165,31 @@ bool valid_job_id(const std::string & id) {
     return std::all_of(id.begin(), id.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.'; });
 }
 
-void send_json(httplib::Response & res, int status, const Json & body) {
+// Json::dump() grows its string by doubling, which for a large response (Explode's stems
+// as base64: a gigabyte for ten minutes of float32) briefly needs up to twice the text.
+// Counting the characters first and writing into a string reserved to that size keeps the
+// peak at the JSON plus one copy of its text.
+struct CountingOutput : nlohmann::detail::output_adapter_protocol<char> {
+    size_t n = 0;
+    void write_character(char) override { n++; }
+    void write_characters(const char *, std::size_t length) override { n += length; }
+};
+
+std::string dump_reserved(const Json & body) {
+    auto counter = std::make_shared<CountingOutput>();
+    nlohmann::detail::serializer<Json>(counter, ' ').dump(body, false, false, 0);
+    std::string text;
+    text.reserve(counter->n);
+    nlohmann::detail::serializer<Json>(nlohmann::detail::output_adapter<char>(text), ' ').dump(body, false, false, 0);
+    return text;
+}
+
+// The JSON is freed once its text is written (a large response is not held twice).
+void send_json(httplib::Response & res, int status, Json && body) {
     res.status = status;
-    res.set_content(body.dump(), "application/json");
+    std::string text = dump_reserved(body);
+    Json().swap(body);
+    res.set_content(std::move(text), "application/json");
 }
 
 void send_error(httplib::Response & res, int status, const std::string & message) {
@@ -523,7 +545,7 @@ void BridgeServer::job(const std::string & path, std::function<Work(Json &)> pre
             Json out = work(ctx);
             work = nullptr;  // what the job held (the audio) goes before the response is built
             finish(&Impl::completed);
-            send_json(res, 200, out);
+            send_json(res, 200, std::move(out));
         } catch (const Cancelled &) {
             finish(&Impl::cancelled);
             send_error(res, 409, cancelled_message());

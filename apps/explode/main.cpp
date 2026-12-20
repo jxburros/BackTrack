@@ -55,6 +55,7 @@ separate and serve:
   --overlap SECONDS     chunk overlap, 0.1 to half the chunk (default: the model's, 1)
   --threads N           chunks separated at once (default: up to 4, one per CPU); each 20 s
                         chunk in flight needs about 200 MB
+  --max-seconds S       longest input accepted (default 3600)
 
 serve:
   --host H              bind address (default 127.0.0.1)
@@ -84,9 +85,16 @@ extern "C" void on_signal(int) {
 const std::vector<std::string> kFlags = {"--augment", "--quiet", "--help", "--version", "--watch-stdin"};
 // Every option that takes a value (`models --json` is a flag there, a file elsewhere); any
 // other option is an error.
-const std::vector<std::string> kOptions = {"--stems", "--passes", "--format", "--output", "--json", "--chunk", "--model",
-                                           "--host", "--port", "--api-key", "--allow-origin", "--allow-host",
-                                           "--max-body-mb", "--max-queue"};
+const std::vector<std::string> kOptions = {"--stems", "--passes", "--format", "--output", "--json", "--chunk", "--overlap",
+                                           "--threads", "--max-seconds", "--model", "--host", "--port", "--api-key",
+                                           "--allow-origin", "--allow-host", "--max-body-mb", "--max-queue"};
+
+double max_seconds(const Args & a) {
+    if (!a.opts.count("--max-seconds")) return backtrack::kDefaultMaxSeconds;
+    double v = to_number(a.get("--max-seconds"), "--max-seconds");
+    if (!(v > 0) || v > 86400) throw BadInput("--max-seconds must be more than 0 and at most 86400 (24 hours)");
+    return v;
+}
 
 backtrack::WavFormat parse_format(const std::string & f) {
     if (f == "pcm16" || f == "16") return backtrack::WavFormat::pcm16;
@@ -240,7 +248,7 @@ int cmd_separate(const Args & a) {
 
     int last = -1;
     backtrack::Progress progress = terminal_progress(last);
-    const explode::Stereo mix = explode::to_stereo_44k(backtrack::load_audio_file(input), progress);
+    const explode::Stereo mix = explode::to_stereo_44k(backtrack::load_audio_file(input, max_seconds(a)), progress);
 
     std::error_code ec;
     fs::create_directories(dir, ec);
@@ -362,14 +370,16 @@ int cmd_serve(const Args & a, bool open_page = false) {
 
     backtrack::http::ServerOptions so;
     so.host = a.get("--host", "127.0.0.1");
-    so.port = int(to_number(a.get("--port", std::to_string(explode::kDefaultPort)), "--port"));
+    so.port = int(backtrack::cli::to_count(a.get("--port", std::to_string(explode::kDefaultPort)), "--port", 0, 65535));
     so.token = a.get("--api-key");
     if (so.token.empty())
         if (const char * env = std::getenv("BACKTRACK_API_KEY")) so.token = env;
     if (a.opts.count("--allow-origin")) so.cors_origins = a.all("--allow-origin");
     so.allow_hosts = a.all("--allow-host");
-    if (a.opts.count("--max-body-mb")) so.max_body_bytes = size_t(to_number(a.get("--max-body-mb"), "--max-body-mb")) << 20;
-    if (a.opts.count("--max-queue")) so.max_queue = int(to_number(a.get("--max-queue"), "--max-queue"));
+    if (a.opts.count("--max-body-mb"))
+        so.max_body_bytes = size_t(backtrack::cli::to_count(a.get("--max-body-mb"), "--max-body-mb", 1, 1 << 20)) << 20;
+    if (a.opts.count("--max-queue")) so.max_queue = int(backtrack::cli::to_count(a.get("--max-queue"), "--max-queue", 0, 1000));
+    const double limit_seconds = max_seconds(a);
     so.name = explode::kAppName;
     so.app = "explode";
     so.role = "separation";
@@ -379,7 +389,10 @@ int cmd_serve(const Args & a, bool open_page = false) {
     so.theme = "blast-zone";
     so.quiet = a.flag("--quiet");
     so.watch_stdin = a.flag("--watch-stdin");  // the server's own watcher: reads fd 0, not stdin's FILE
-    so.on_listening = [open_page](int port) {
+    const std::string shown_host = so.host.find(':') != std::string::npos ? "[" + so.host + "]" : so.host;
+    so.on_listening = [open_page, shown_host, models = registry->models().size(), token = !so.token.empty()](int port) {
+        std::fprintf(stderr, "%s %s on http://%s:%d (%zu models)%s\n", explode::kAppName, backtrack::version(),
+                     shown_host.c_str(), port, models, token ? ", API key required" : "");
         if (open_page) backtrack::cli::open_in_browser("http://127.0.0.1:" + std::to_string(port) + "/");
     };
     bool loopback = so.host == "127.0.0.1" || so.host == "localhost" || so.host == "::1";
@@ -388,7 +401,7 @@ int cmd_serve(const Args & a, bool open_page = false) {
 
     backtrack::http::BridgeServer server(so);
 
-    server.get("/info", [registry, default_model]() {
+    server.get("/info", [registry, default_model, limit_seconds]() {
         json models = json::array();
         for (const auto & m : registry->models()) models.push_back(model_json(m->info()));
         const explode::ModelInfo & def = registry->get(default_model).info();
@@ -416,14 +429,14 @@ int cmd_serve(const Args & a, bool open_page = false) {
                     {"chunk_seconds", {explode::kMinChunkSeconds, explode::kMaxChunkSeconds}},
                     {"response_chars_per_stem_second", per_second},
                     {"max_response_seconds_hint", hint},
+                    {"max_seconds", limit_seconds},
                     {"capabilities", {"SOURCE_SEPARATION", "VOCAL_ISOLATION", "STEM_OUTPUT"}}};
     });
 
-    server.job("/separate", [registry, default_model, defaults](const json & body) -> backtrack::http::BridgeServer::Work {
+    server.job("/separate", [registry, default_model, defaults, limit_seconds](json & body) -> backtrack::http::BridgeServer::Work {
         using namespace backtrack::http;
-        // Read the base64 in place (req_string reports a missing or non-string field).
-        const json * audio_field = field(body, "audio_base64");
-        if (!audio_field || !audio_field->is_string()) req_string(body, "audio_base64", true);
+        // The base64 is moved out of the body (no copy); it is decoded once the other fields check out.
+        std::string audio_text = take_string(body, "audio_base64", true);
         const explode::Model & model = registry->get(req_string(body, "model", false, default_model));
         explode::Options opt = defaults;
         if (const json * s = field(body, "stems")) {
@@ -441,11 +454,12 @@ int cmd_serve(const Args & a, bool open_page = false) {
         const size_t outputs = explode::plan_stems(model.info(), opt.stems).outputs.size();  // 400 before queueing
         explode::resolve_options(model.info(), opt);
         // Decoded now (a 400 for bad base64), and held instead of the text: 3/4 of its size.
-        std::vector<uint8_t> bytes = backtrack::base64_decode(audio_field->get_ref<const std::string &>());
+        std::vector<uint8_t> bytes = backtrack::base64_decode(audio_text);
+        std::string().swap(audio_text);
         if (bytes.empty()) throw BadInput("'audio_base64' is empty");
-        return [&model, opt, format, outputs, bytes = std::move(bytes)](JobContext & job) mutable {
+        return [&model, opt, format, outputs, limit_seconds, bytes = std::move(bytes)](JobContext & job) mutable {
             job.progress.step("decode", 0.0);
-            backtrack::Audio audio = backtrack::decode_audio(bytes.data(), bytes.size());
+            backtrack::Audio audio = backtrack::decode_audio(bytes.data(), bytes.size(), limit_seconds);
             std::vector<uint8_t>().swap(bytes);
             const explode::Stereo mix = explode::to_stereo_44k(std::move(audio), job.progress);
             // Each stem goes straight from the pipeline into its base64 WAV, so no stem is
@@ -478,9 +492,6 @@ int cmd_serve(const Args & a, bool open_page = false) {
 
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
-    std::fprintf(stderr, "%s %s on http://%s:%d (%zu models)%s\n", explode::kAppName, backtrack::version(),
-                 so.host.find(':') != std::string::npos ? ("[" + so.host + "]").c_str() : so.host.c_str(), so.port,
-                 registry->models().size(), so.token.empty() ? "" : ", API key required");
     bool ok = server.listen();
     if (!ok && !g_interrupted) {
         std::fprintf(stderr, "error: cannot listen on %s:%d\n", so.host.c_str(), so.port);
