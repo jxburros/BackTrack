@@ -93,7 +93,7 @@ Status is **done**, **in progress**, **next** (start soon) or **later**.
 - 0.7.1: fixes from a full audit (see the [changelog](CHANGELOG.md)): hostile audio can no longer
   make the servers allocate gigabytes, DNS rebinding off loopback, Explode's memory no longer grows
   with song length, the hub's TRAIN tab no longer freezes it, training's skip-if-unchanged and
-  Stop, and sanitizer builds in CI.
+  Stop, and sanitizer builds and fuzzing (`fuzz/`) in CI.
 
 **Now**
 

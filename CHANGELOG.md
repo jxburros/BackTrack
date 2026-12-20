@@ -22,6 +22,13 @@ Fixes from a full audit of the apps, the hub, training and CI.
   accepted any `Host`; now only this machine's names and addresses (plus `--allow-host`) are.
 - **Model files are checked**: a string array where numbers belong aborted the server, and
   out-of-range front-end values could hang it or index out of bounds.
+- **A model file can no longer abort the server.** ggml's GGUF reader sizes one allocation from
+  the tensor shapes a header declares and aborts when it fails, and it accepts a shape with a 0
+  dimension that ggml's tensor constructor then asserts on. Both loaders now read the header first
+  and refuse such a file before ggml does either. Found by the new fuzzers.
+- **Audio found by the fuzzers:** NaN and infinity in a float WAV now decode as silence (PCM output
+  converted NaN to an integer, and one NaN wiped out a window of notes), and an MS-ADPCM file can
+  no longer overflow a signed integer in dr_wav (a local patch, `third_party/dr_libs/README.md`).
 - The page's CSP no longer allows inline scripts (the theme bootstrap is `ui/theme.js`).
 - The desktop apps' commands are scoped (the hub's window only), windows cannot be navigated away
   by a stray drop, the TRAIN tab never deletes a venv it didn't make, and a plugin id from a file
@@ -54,6 +61,13 @@ Fixes from a full audit of the apps, the hub, training and CI.
   E-GMD and Groove downloads are checked by size and MD5.
 - **WebAssembly**: out-of-memory is a `SurveilError` instead of silent corruption.
 - x64 builds say so when the CPU lacks AVX2, FMA or F16C instead of crashing.
+
+### Added
+
+- **Fuzzing** (`fuzz/`, `-DBACKTRACK_FUZZ=ON` with Clang): libFuzzer harnesses for uploaded audio
+  (and what both apps do right after decoding), base64, model files, and the transcription
+  context with the note picking it steers, with seed corpora and dictionaries. CI runs each for a
+  minute.
 
 ### Changed
 

@@ -4,7 +4,8 @@
 # training code's parity check, few-second toy drum and bass training runs, the
 # performed-audio and augmentation checks, the pipeline's dry run, and the WebAssembly
 # build checked against the native binary; on Windows, the training checks that need no
-# PyTorch (chords, the pipeline's dry run and its scheduled-run script).
+# PyTorch (chords, the pipeline's dry run and its scheduled-run script); and each libFuzzer
+# harness in fuzz/ for a minute.
 #
 # Actions are pinned to commits (the same ones release.yml uses); setup-python is not
 # pinned anywhere in this repository yet.
@@ -148,6 +149,63 @@ jobs:
 
   # training/: PyTorch and the binary must agree (front end and likelihoods),
   # and the pipeline must train, export and evaluate a model end to end.
+  # fuzz/: each libFuzzer harness for a minute from the checked-in seeds, with ASan and UBSan.
+  # A crash fails the job and uploads the input that caused it.
+  fuzz:
+    name: fuzz (libFuzzer, a minute per target)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20"
+
+      - name: Install ggml
+        run: npm ci
+
+      - name: Install Clang and its fuzzer runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 libclang-rt-18-dev
+
+      - name: Configure
+        run: |
+          cmake -B build-fuzz -DBACKTRACK_FUZZ=ON -DBACKTRACK_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF
+
+      - name: Build
+        run: cmake --build build-fuzz -j 4 --target fuzz-decode-audio fuzz-base64 fuzz-gguf-model fuzz-context
+
+      - name: Fuzz
+        run: |
+          mkdir -p fuzz-artifacts
+          status=0
+          for spec in decode-audio:audio:65536 base64::4096 gguf-model:gguf:131072 context:context:4096; do
+            IFS=: read -r name dict maxlen <<< "$spec"
+            work="$RUNNER_TEMP/corpus-$name"
+            mkdir -p "$work"
+            args=(-max_total_time=60 -max_len="$maxlen" -artifact_prefix="fuzz-artifacts/$name-")
+            [ -n "$dict" ] && args+=(-dict="fuzz/$dict.dict")
+            echo "::group::$name"
+            ./build-fuzz/fuzz-"$name" "$work" "fuzz/corpus/$name" "${args[@]}" || status=1
+            echo "::endgroup::"
+          done
+          exit $status
+
+      - name: Keep the inputs that crashed
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz-artifacts/
+          retention-days: 14
+
   training:
     needs: build
     name: training (parity, toy model)

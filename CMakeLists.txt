@@ -12,6 +12,19 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 option(BUILD_SHARED_LIBS "Build shared dependencies" OFF)
 option(BACKTRACK_BUILD_TESTS "Build the core unit tests" ON)
+option(BACKTRACK_FUZZ "Build the libFuzzer harnesses in fuzz/ (Clang; instruments every target)" OFF)
+
+# Fuzzing (fuzz/README.md): every target, ggml included, is built with
+# coverage instrumentation and AddressSanitizer + UndefinedBehaviorSanitizer,
+# so the harnesses see into the code they drive. Set before any target exists.
+if(BACKTRACK_FUZZ)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "BACKTRACK_FUZZ needs Clang (libFuzzer): -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++")
+    endif()
+    add_compile_options(-fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined
+                        -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=address,undefined)
+endif()
 
 if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release)
@@ -95,6 +108,18 @@ file(WRITE ${BACKTRACK_GGML_GIT_SHIM}
 set(GIT_EXE "${CMAKE_COMMAND};-P;${BACKTRACK_GGML_GIT_SHIM}" CACHE INTERNAL "git as ggml sees it: the pinned commit" FORCE)
 
 add_subdirectory(${BACKTRACK_GGML_SRC} ${CMAKE_BINARY_DIR}/ggml)
+# Fuzzing: two of Clang's checks are off in ggml's own code (fuzz/README.md, "Not reported").
+# function: the CPU backend calls its fp32-to-fp16 converters through void * function pointers
+# (ggml-cpu.c, from_float), on every model run, whatever the input. enum: the GGUF reader loads
+# a file's type number into its gguf_type enum before checking it (gguf.cpp), and refuses the
+# file when it is out of range. Both are upstream code; BackTrack's own code keeps every check.
+if(BACKTRACK_FUZZ)
+    foreach(target ggml-base ggml-cpu)
+        if(TARGET ${target})
+            target_compile_options(${target} PRIVATE -fno-sanitize=function,enum)
+        endif()
+    endforeach()
+endif()
 
 # The instruction sets the ggml CPU backend is compiled to require on x86 (GGML_NATIVE builds
 # for this machine, GGML_BACKEND_DL picks a variant at run time: then nothing). The apps check
@@ -249,4 +274,19 @@ if (BACKTRACK_BUILD_TESTS)
     target_include_directories(backtrack-explode-tests PRIVATE apps/explode)
     target_link_libraries(backtrack-explode-tests PRIVATE backtrack-core Threads::Threads)
     add_test(NAME backtrack-explode-tests COMMAND backtrack-explode-tests)
+endif()
+
+# libFuzzer harnesses (fuzz/README.md): -DBACKTRACK_FUZZ=ON with Clang.
+if (BACKTRACK_FUZZ)
+    set(BACKTRACK_SURVEIL_LIB apps/surveil/model.cpp apps/surveil/notes.cpp apps/surveil/surveil.cpp)
+    add_executable(fuzz-decode-audio fuzz/fuzz_decode_audio.cpp apps/explode/explode.cpp)
+    add_executable(fuzz-base64 fuzz/fuzz_base64.cpp)
+    add_executable(fuzz-gguf-model fuzz/fuzz_gguf_model.cpp ${BACKTRACK_SURVEIL_LIB})
+    add_executable(fuzz-context fuzz/fuzz_context.cpp ${BACKTRACK_SURVEIL_LIB})
+    foreach(target fuzz-decode-audio fuzz-base64 fuzz-gguf-model fuzz-context)
+        target_include_directories(${target} PRIVATE apps/surveil apps/explode apps/common)
+        target_compile_options(${target} PRIVATE ${BACKTRACK_WARNINGS})
+        target_link_libraries(${target} PRIVATE backtrack-core backtrack-json Threads::Threads)
+        target_link_options(${target} PRIVATE -fsanitize=fuzzer)
+    endforeach()
 endif()

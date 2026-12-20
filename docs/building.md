@@ -88,6 +88,25 @@ Leak detection is on for the unit tests and off for the smoke tests, whose serve
 from outside mid-life (a leak report at that point says little); they pass with it on too, as of
 0.7.0.
 
+## Fuzzing
+
+`fuzz/` holds libFuzzer harnesses for what the servers read from outside: uploaded audio (WAV,
+FLAC, MP3, and what both apps do right after decoding), base64, model files and the
+transcription context (with the note picking it steers). CI runs each for a minute (`ci.yml`, the
+`fuzz` job). They need Clang with its fuzzer runtime (on Ubuntu, `clang` and
+`libclang-rt-18-dev`):
+
+```bash
+cmake -B build-fuzz -DBACKTRACK_FUZZ=ON -DBACKTRACK_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF
+cmake --build build-fuzz -j --target fuzz-decode-audio fuzz-base64 fuzz-gguf-model fuzz-context
+mkdir -p build-fuzz/work && ./build-fuzz/fuzz-decode-audio build-fuzz/work fuzz/corpus/decode-audio \
+  -dict=fuzz/audio.dict -max_total_time=300
+```
+
+[fuzz/README.md](../fuzz/README.md) has each target's input, dictionary and settings, and what to
+do with a crash.
+
 ## WebAssembly
 
 Surveil also builds with Emscripten, for Song Deck's page; see [wasm/README.md](../wasm/README.md):
