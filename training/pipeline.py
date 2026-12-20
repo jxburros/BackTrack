@@ -329,18 +329,23 @@ class Runner:
         except FileNotFoundError:
             raise StepFailed(f"could not start {cmd[0]!r}: not found (is it installed and on PATH?)")
         assert self.child.stdout
-        for raw in iter(self.child.stdout.readline, b""):
-            line = raw.decode("utf-8", "replace")
-            sys.stdout.write(line)
-            sys.stdout.flush()
-            self.tail = (self.tail + [line.rstrip()])[-40:]
-            if self.capture is not None and self.capture in line:
-                self.captured.append(line.rstrip())
-            if self.log:
-                self.log.write(line)
-                self.log.flush()
-        code = self.child.wait()
-        self.child = None
+        try:
+            for raw in iter(self.child.stdout.readline, b""):
+                line = raw.decode("utf-8", "replace")
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                self.tail = (self.tail + [line.rstrip()])[-40:]
+                if self.capture is not None and self.capture in line:
+                    self.captured.append(line.rstrip())
+                if self.log:
+                    self.log.write(line)
+                    self.log.flush()
+            code = self.child.wait()
+        except BaseException:  # Ctrl-C, a stop, or an error here: the child stops now, before any cleanup
+            self.stop(self.child, interrupt=True)
+            raise
+        finally:
+            self.child = None
         if check and code != 0:
             raise StepFailed(f"{Path(cmd[0]).name} {' '.join(cmd[1:4])} ... exited with code {code}")
         return code
@@ -363,7 +368,8 @@ class Runner:
 
     def stop(self, proc, interrupt=False) -> None:
         """Ends proc and its process group. interrupt: SIGINT first (what Ctrl-C would have sent;
-        the trainers then say how to resume), then SIGTERM, then SIGKILL."""
+        the trainers then say how to resume), then SIGTERM, then SIGKILL, all within 10 s: the
+        desktop hub's STOP sends the pipeline SIGTERM and kills it 10 s later."""
         if proc is None or proc.poll() is not None:
             return
         if WINDOWS:
@@ -386,7 +392,9 @@ class Runner:
             except PermissionError:
                 proc.send_signal(sig)
 
-        for sig, wait in ([(signal.SIGINT, 10)] if interrupt else []) + [(signal.SIGTERM, 20), (signal.SIGKILL, 10)]:
+        steps = [(signal.SIGINT, 3), (signal.SIGTERM, 4), (signal.SIGKILL, 2)] if interrupt else \
+            [(signal.SIGTERM, 20), (signal.SIGKILL, 10)]
+        for sig, wait in steps:
             send(sig)
             try:
                 proc.wait(wait)
