@@ -1,11 +1,13 @@
 // Unit tests for the parts that are easy to get silently wrong: file
 // formats, the front end's bin placement, music parsing, and the placeholder
 // pipeline end to end. Run with ctest or ./build/backtrack-tests.
+#include "cli.h"
 #include "explode.h"
 #include "surveil.h"
 
 #include "backtrack/audio.h"
 #include "backtrack/base64.h"
+#include "backtrack/fft.h"
 #include "backtrack/ggml_util.h"
 #include "backtrack/hcqt.h"
 #include "backtrack/midi.h"
@@ -16,11 +18,14 @@
 #include "ggml.h"
 #include "gguf.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -465,6 +470,289 @@ void test_stft_and_explode() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Hostile and odd input: audio headers that lie, malformed GGUF metadata,
+// overlapping notes, command-line typos.
+// ---------------------------------------------------------------------------
+
+void put_le(std::vector<uint8_t> & b, uint64_t v, int bytes) {
+    for (int i = 0; i < bytes; i++) b.push_back(uint8_t(v >> (8 * i)));
+}
+
+// An RF64 file whose ds64 chunk claims `claimed` stereo 16-bit frames at 384 kHz (about an
+// hour) while the data chunk holds `present_bytes` of silence.
+std::vector<uint8_t> rf64_bomb(uint64_t claimed, size_t present_bytes) {
+    std::vector<uint8_t> b = {'R', 'F', '6', '4'};
+    put_le(b, 0xffffffffu, 4);
+    b.insert(b.end(), {'W', 'A', 'V', 'E', 'd', 's', '6', '4'});
+    put_le(b, 28, 4);
+    put_le(b, 0xffffffffffffull, 8);   // RIFF size
+    put_le(b, claimed * 4, 8);         // data size
+    put_le(b, claimed, 8);             // sample count
+    put_le(b, 0, 4);                   // table length
+    b.insert(b.end(), {'f', 'm', 't', ' '});
+    put_le(b, 16, 4);
+    put_le(b, 1, 2);                   // PCM
+    put_le(b, 2, 2);                   // stereo
+    put_le(b, 384000, 4);
+    put_le(b, 384000 * 4, 4);
+    put_le(b, 4, 2);
+    put_le(b, 16, 2);
+    b.insert(b.end(), {'d', 'a', 't', 'a'});
+    put_le(b, 0xffffffffu, 4);         // "see ds64"
+    b.resize(b.size() + present_bytes, 0);
+    return b;
+}
+
+// A FLAC stream of CONSTANT subframes (mono, 16-bit, 44.1 kHz, 4096-sample blocks): a few
+// bytes per block, so a tiny file can decode to any length. STREAMINFO's total is `declared`
+// (0: unknown).
+std::vector<uint8_t> constant_flac(int blocks, int16_t value, uint64_t declared) {
+    struct Bits {
+        std::vector<uint8_t> out;
+        int used = 0;
+        void put(uint64_t v, int n) {
+            for (int i = n - 1; i >= 0; i--) {
+                if (used == 0) out.push_back(0);
+                out.back() |= uint8_t(((v >> i) & 1) << (7 - used));
+                used = (used + 1) & 7;
+            }
+        }
+    };
+    auto crc8 = [](const uint8_t * d, size_t n) {
+        uint8_t c = 0;
+        for (size_t i = 0; i < n; i++) {
+            c ^= d[i];
+            for (int k = 0; k < 8; k++) c = uint8_t(c & 0x80 ? (c << 1) ^ 0x07 : c << 1);
+        }
+        return c;
+    };
+    auto crc16 = [](const uint8_t * d, size_t n) {
+        uint16_t c = 0;
+        for (size_t i = 0; i < n; i++) {
+            c ^= uint16_t(d[i] << 8);
+            for (int k = 0; k < 8; k++) c = uint16_t(c & 0x8000 ? (c << 1) ^ 0x8005 : c << 1);
+        }
+        return c;
+    };
+    Bits s;
+    s.out = {'f', 'L', 'a', 'C', 0x80, 0, 0, 34};  // last metadata block: STREAMINFO, 34 bytes
+    s.put(4096, 16);
+    s.put(4096, 16);
+    s.put(0, 24);
+    s.put(0, 24);
+    s.put(44100, 20);
+    s.put(0, 3);   // channels - 1
+    s.put(15, 5);  // bits per sample - 1
+    s.put(declared, 36);
+    for (int i = 0; i < 16; i++) s.put(0, 8);  // MD5 unknown
+    for (int f = 0; f < blocks; f++) {
+        Bits h;
+        h.put(0x3ffe, 14);
+        h.put(0, 2);    // reserved, fixed block size
+        h.put(12, 4);   // 4096 samples
+        h.put(9, 4);    // 44.1 kHz
+        h.put(0, 4);    // mono
+        h.put(4, 3);    // 16 bits
+        h.put(0, 1);
+        if (f < 0x80) h.put(uint64_t(f), 8);  // frame number, UTF-8 style
+        else if (f < 0x800) { h.put(0xc0 | (f >> 6), 8); h.put(0x80 | (f & 0x3f), 8); }
+        else { h.put(0xe0 | (f >> 12), 8); h.put(0x80 | ((f >> 6) & 0x3f), 8); h.put(0x80 | (f & 0x3f), 8); }
+        h.put(crc8(h.out.data(), h.out.size()), 8);
+        h.put(0, 8);    // subframe: CONSTANT, no wasted bits
+        h.put(uint16_t(value), 16);
+        uint16_t c = crc16(h.out.data(), h.out.size());
+        h.put(c, 16);
+        s.out.insert(s.out.end(), h.out.begin(), h.out.end());
+    }
+    return s.out;
+}
+
+void test_hostile_audio() {
+    using clock = std::chrono::steady_clock;
+    // The audit's 88-byte RF64 bomb: about an hour claimed, 8 bytes present. It used to
+    // allocate the claimed 11 GB; now it is read for what it holds (too short) at once.
+    std::vector<uint8_t> bomb = rf64_bomb(1380000000ull, 8);
+    check(bomb.size() == 88, "RF64 bomb is 88 bytes");
+    auto t0 = clock::now();
+    expect_throw([&] { backtrack::decode_audio(bomb.data(), bomb.size()); }, "RF64 bomb rejected");
+    check(std::chrono::duration<double>(clock::now() - t0).count() < 1.0, "RF64 bomb rejected quickly");
+    // With real data behind the lie, only that data is decoded and reserved.
+    std::vector<uint8_t> big = rf64_bomb(1380000000ull, 40000);
+    backtrack::Audio a = backtrack::decode_audio(big.data(), big.size());
+    check(a.frames() == 10000 && a.samples.capacity() <= (size_t(1) << 21), "RF64 claim: memory follows the data present");
+
+    // Truncated, empty, header-only and one-sample WAVs.
+    backtrack::Audio src;
+    src.sample_rate = 22050;
+    src.channels = 1;
+    src.samples = sine(440, 1.0, 22050);
+    std::vector<uint8_t> wav = backtrack::encode_wav(src);
+    std::vector<uint8_t> cut(wav.begin(), wav.begin() + long(wav.size() / 2));
+    backtrack::Audio half = backtrack::decode_audio(cut.data(), cut.size());
+    check(half.frames() > 10000 && half.frames() < 12000, "truncated WAV decodes what is there");
+    expect_throw([] { backtrack::decode_audio(nullptr, 0); }, "empty input rejected");
+    expect_throw([&] { backtrack::decode_audio(wav.data(), 44); }, "header-only WAV rejected");
+    backtrack::Audio one = src;
+    one.samples.resize(1);
+    std::vector<uint8_t> one_wav = backtrack::encode_wav(one);
+    expect_throw([&] { backtrack::decode_audio(one_wav.data(), one_wav.size()); }, "one-sample WAV rejected (too short)");
+    backtrack::Audio zero_rate = src;
+    zero_rate.sample_rate = 0;
+    std::vector<uint8_t> zr = backtrack::encode_wav(zero_rate);
+    expect_throw([&] { backtrack::decode_audio(zr.data(), zr.size()); }, "sample rate 0 rejected");
+
+    // The duration limit.
+    expect_throw([&] { backtrack::decode_audio(wav.data(), wav.size(), 0.5); }, "WAV over the limit rejected");
+    check(backtrack::decode_audio(wav.data(), wav.size(), 1.5).frames() == 22050, "WAV under the limit decodes");
+
+    // FLAC: a real stream decodes; one longer than the limit is stopped at the limit (with or
+    // without STREAMINFO saying so), not decoded to the end first.
+    std::vector<uint8_t> flac = constant_flac(4, 8192, 4 * 4096);
+    backtrack::Audio fa = backtrack::decode_audio(flac.data(), flac.size());
+    check(fa.sample_rate == 44100 && fa.channels == 1 && fa.frames() == 4 * 4096 && std::fabs(fa.samples[100] - 0.25f) < 1e-6,
+          "FLAC decodes (" + std::to_string(fa.frames()) + " frames)");
+    std::vector<uint8_t> long_flac = constant_flac(30, 100, 0);  // 2.8 s, length not declared
+    expect_throw([&] { backtrack::decode_audio(long_flac.data(), long_flac.size(), 1.0); }, "undeclared FLAC over the limit rejected");
+    check(backtrack::decode_audio(long_flac.data(), long_flac.size(), 3.0).frames() == 30 * 4096, "undeclared FLAC under the limit decodes");
+    std::vector<uint8_t> lying_flac = constant_flac(2, 100, 44100ull * 7200);  // claims two hours
+    expect_throw([&] { backtrack::decode_audio(lying_flac.data(), lying_flac.size()); }, "FLAC declaring more than the limit rejected");
+    expect_throw([] { std::vector<uint8_t> b = {'f', 'L', 'a', 'C', 0, 0}; backtrack::decode_audio(b.data(), b.size()); },
+                 "truncated FLAC rejected");
+    expect_throw([] { std::vector<uint8_t> b = {'I', 'D', '3', 0, 0, 0, 0, 0}; backtrack::decode_audio(b.data(), b.size()); },
+                 "empty MP3 rejected");
+
+    expect_throw([] { backtrack::next_pow2(std::numeric_limits<int>::max()); }, "next_pow2 refuses to overflow");
+    check(backtrack::next_pow2(1000) == 1024 && backtrack::next_pow2(1) == 1, "next_pow2");
+}
+
+// A malformed GGUF fails to load with BadInput: never an abort, a hang or a huge allocation.
+void test_malformed_gguf() {
+    ggml_backend_t backend = backtrack::init_backend("CPU", 1);
+    auto bad = [&](const std::string & kind, const std::string & what, const std::function<void(gguf_context *)> & edit) {
+        auto f = surveil::make_placeholder(kind, "wired", 0);
+        edit(f->gguf());
+        try {
+            surveil::Model::load(std::move(f), "bad", backend);
+            check(false, what + " (loaded)");
+        } catch (const backtrack::BadInput &) {
+            check(true, what);
+        }
+    };
+    const char * words[] = {"one", "two"};
+    bad("pitched", "string array for audio.harmonics", [&](gguf_context * g) { gguf_set_arr_str(g, "audio.harmonics", words, 2); });
+    bad("drums", "string array for audio.class_notes", [&](gguf_context * g) { gguf_set_arr_str(g, "audio.class_notes", words, 2); });
+    bad("pitched", "audio.top_fraction near 0", [](gguf_context * g) { gguf_set_val_f32(g, "audio.top_fraction", 1e-30f); });
+    bad("pitched", "negative audio.pitch_min", [](gguf_context * g) { gguf_set_val_i32(g, "audio.pitch_min", -5); });
+    bad("pitched", "audio.pitch_min past MIDI", [](gguf_context * g) { gguf_set_val_i32(g, "audio.pitch_min", 100); });
+    bad("pitched", "audio.sample_rate 0", [](gguf_context * g) { gguf_set_val_u32(g, "audio.sample_rate", 0); });
+    bad("pitched", "huge audio.hop", [](gguf_context * g) { gguf_set_val_u32(g, "audio.hop", 4000000000u); });
+    bad("pitched", "negative audio.fmin", [](gguf_context * g) { gguf_set_val_f32(g, "audio.fmin", -1.0f); });
+    bad("pitched", "NaN audio.filter_scale", [](gguf_context * g) { gguf_set_val_f32(g, "audio.filter_scale", std::nanf("")); });
+    bad("pitched", "string audio.hop", [](gguf_context * g) { gguf_set_val_str(g, "audio.hop", "256"); });
+    bad("pitched", "huge audio.harmonics", [](gguf_context * g) {
+        float h[] = {1.0f, 1e30f};
+        gguf_set_arr_data(g, "audio.harmonics", GGUF_TYPE_FLOAT32, h, 2);
+    });
+    bad("drums", "audio.class_notes past 127", [](gguf_context * g) {
+        int32_t n[] = {36, 38, 45, 42, 46, 49, 300};
+        gguf_set_arr_data(g, "audio.class_notes", GGUF_TYPE_INT32, n, 7);
+    });
+    // GgufFile::numbers() reads numbers only.
+    auto f = surveil::make_placeholder("pitched", "wired", 0);
+    gguf_set_arr_str(f->gguf(), "audio.harmonics", words, 2);
+    check(f->numbers("audio.harmonics").empty() && f->strings("audio.harmonics").size() == 2, "numbers() of a string array is empty");
+
+    // Unreadable files.
+    const std::filesystem::path dir = std::filesystem::temp_directory_path();
+    const std::string empty = (dir / "backtrack-test-empty.gguf").string(), junk = (dir / "backtrack-test-junk.gguf").string();
+    { std::ofstream(empty, std::ios::binary); }
+    { std::ofstream(junk, std::ios::binary) << "GGUF" << std::string(64, '\x7f'); }
+    expect_throw([&] { backtrack::GgufFile::open(empty, true); }, "empty GGUF rejected");
+    expect_throw([&] { backtrack::GgufFile::open(junk, false); }, "junk GGUF rejected");
+    std::filesystem::remove(empty);
+    std::filesystem::remove(junk);
+    ggml_backend_free(backend);
+}
+
+// Grid snapping never pulls a note into the previous note of the same pitch, chord spans are
+// clamped, and the MIDI writer never sounds one pitch twice at once.
+void test_note_overlaps() {
+    surveil::ModelSpec spec;
+    spec.kind = "pitched";
+    spec.pitch_min = 60;
+    surveil::Activations a;
+    a.frames = 200;
+    a.outputs = 1;
+    a.bins = 3;
+    a.frame_rate = 100;
+    a.note.assign(200, 0.0f);
+    a.onset.assign(200, 0.0f);
+    a.offset.assign(200, 0.0f);
+    for (int t = 0; t < 100; t++) a.note[size_t(t)] = 0.9f;
+    a.onset[0] = a.onset[52] = 0.9f;  // a re-attack at 0.52 s, 20 ms after the 0.5 s grid line
+    surveil::PickOptions opt;
+    opt.source = "piano";
+    opt.context.tempo = 120;
+    std::vector<surveil::Note> notes = surveil::pick_notes(a, spec, opt);
+    bool apart = notes.size() == 2;
+    for (size_t i = 1; apart && i < notes.size(); i++) apart = notes[i].start >= notes[i - 1].end - 1e-9;
+    check(apart, "grid snapping keeps same-pitch notes apart (" + std::to_string(notes.size()) + " notes)");
+
+    // Chord spans far outside the audio, and cancellation during the priors.
+    surveil::ChordSpan c;
+    c.symbol = "C";
+    c.chord = *backtrack::parse_chord("C");
+    c.start = -1e300;
+    c.end = 1e300;
+    opt.context.chords = {c, c};
+    check(surveil::pick_notes(a, spec, opt).size() == 2, "huge chord spans are clamped");
+    backtrack::Progress stop;
+    stop.cancelled = [] { return true; };
+    expect_throw([&] { surveil::pick_notes(a, spec, opt, stop); }, "chord priors check for cancellation");
+
+    // The writer, given overlapping notes of one pitch: no note-on while that pitch sounds.
+    backtrack::MidiPart part;
+    part.notes = {{60, 0.0, 0.6, 100, {}}, {60, 0.5, 1.0, 100, {}}, {60, 1.2, 1.5, 100, {}}, {60, 1.2, 1.4, 90, {}}};
+    std::vector<uint8_t> m = backtrack::write_midi({part}, {});
+    auto be32 = [&](size_t p) { return uint32_t(m[p]) << 24 | uint32_t(m[p + 1]) << 16 | uint32_t(m[p + 2]) << 8 | m[p + 3]; };
+    size_t pos = 14;
+    pos += 8 + be32(pos + 4);
+    size_t end = pos + 8 + be32(pos + 4);
+    pos += 8;
+    bool sounding = false, valid = true;
+    int ons = 0;
+    while (pos < end) {
+        while (m[pos] & 0x80) pos++;
+        pos++;
+        uint8_t st = m[pos];
+        if (st == 0xff) { pos += 3 + m[pos + 2]; continue; }
+        if ((st & 0xf0) == 0x90) { valid = valid && !sounding; sounding = true; ons++; }
+        else if ((st & 0xf0) == 0x80) { valid = valid && sounding; sounding = false; }
+        pos += (st & 0xf0) == 0xc0 ? 2 : 3;
+    }
+    check(valid && ons == 3 && !sounding, "MIDI writer keeps one pitch's notes apart (" + std::to_string(ons) + " note-ons)");
+}
+
+void test_cli_args() {
+    std::vector<std::string> flags = {"--quiet", "--help"}, options = {"--format", "--output"};
+    auto parse = [&](std::vector<std::string> words) {
+        std::vector<char *> argv;
+        for (std::string & w : words) argv.push_back(&w[0]);
+        return backtrack::cli::parse_args(int(argv.size()), argv.data(), 1, flags, options);
+    };
+    backtrack::cli::Args a = parse({"app", "in.wav", "--format", "float32", "-o", "out", "--quiet"});
+    check(a.positional == std::vector<std::string>{"in.wav"} && a.get("--format") == "float32" && a.get("--output") == "out" &&
+              a.flag("--quiet"),
+          "known options parse");
+    expect_throw([&] { parse({"app", "in.wav", "--fromat", "float32"}); }, "unknown option is an error");
+    expect_throw([&] { parse({"app", "in.wav", "--fromat=float32"}); }, "unknown --option=value is an error");
+    expect_throw([&] { parse({"app", "-x", "in.wav"}); }, "unknown short option is an error");
+    expect_throw([] { backtrack::cli::to_count("-1", "--max-queue", 0, 10); }, "negative count rejected");
+    expect_throw([] { backtrack::cli::to_count("2.5", "--max-queue", 0, 10); }, "fractional count rejected");
+    check(backtrack::cli::to_count("7", "--max-queue", 0, 10) == 7, "count parsed");
+}
+
 } // namespace
 
 int main() {
@@ -477,6 +765,10 @@ int main() {
     test_placeholder_pipeline();
     test_drum_layouts();
     test_stft_and_explode();
+    test_hostile_audio();
+    test_malformed_gguf();
+    test_note_overlaps();
+    test_cli_args();
     std::printf("passed: %d, failed: %d\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

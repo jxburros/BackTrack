@@ -21,12 +21,15 @@ This is what the page does, and what Song Deck's adapter does without the pollin
 
 | Rule              | Behaviour                                                                                                                                                                                         |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Bind address      | `127.0.0.1` unless `--host` says otherwise. Bound to loopback, requests whose `Host` is not a loopback name get 403 (DNS-rebinding protection); `--allow-host NAME` adds names.                      |
+| Bind address      | `127.0.0.1` unless `--host` says otherwise. Bound anywhere else without `--api-key`, the server warns that anyone who can reach it can use it.                                                     |
+| Host check        | DNS-rebinding protection. Without an API key, a request's `Host` must be one of this machine's own names: `localhost`, `127.0.0.1`, `::1`, the bound address, the host name (and `name.local`) and the addresses of its network interfaces, plus any `--allow-host NAME` (repeatable). Anything else gets 403, wherever the server is bound. With an API key and a non-loopback `--host`, any `Host` is accepted (behind a reverse proxy, say): the key protects it. |
 | Auth              | Off by default. `--api-key KEY` (or `$BACKTRACK_API_KEY`) requires `Authorization: Bearer KEY` on everything except `GET /health` and the page (`GET /` and its files: CSS, scripts, fonts). Compared in constant time. 401 otherwise. |
-| CORS              | Allowed origins are Song Deck's studio and local server (`http://localhost:5173`, `http://127.0.0.1:5173`, `http://localhost:7788`, `http://127.0.0.1:7788`) plus the page's own origin. `--allow-origin URL` (repeatable) replaces the list; `*` allows any. Other origins get 403. Preflights (including Private Network Access) answer 204. |
+| CORS              | Allowed origins are Song Deck's studio and local server (`http://localhost:5173`, `http://127.0.0.1:5173`, `http://localhost:7788`, `http://127.0.0.1:7788`) plus the page's own origin. 5173 is the port of the studio's development server, which is Vite's default port: any Vite dev server on this machine at that port is allowed too, so pass `--allow-origin` if that matters to you. The page's own origin (`http://<Host>`) counts only when the `Host` is one of the names in the Host check above. `--allow-origin URL` (repeatable) replaces the list; `*` allows any. Other origins get 403. Preflights (including Private Network Access) answer 204. Responses expose `X-Job-Id`, `X-Cancelled-Jobs` and `Retry-After` to scripts. |
 | Errors            | Non-2xx with `{"error": "<message>"}`: 400 invalid input, 401 auth, 403 origin or host, 404 unknown model or endpoint, 409 busy or cancelled, 413 body too large, 503 shutting down or loading.     |
-| Jobs              | One job runs at a time; up to `--max-queue` (default 4) wait behind it, and more get 409. A job stops when its client disconnects or on `POST /cancel`. `X-Job-Id` (request or generated) comes back on the response. |
-| Body size         | 512 MB by default (`--max-body-mb`).                                                                                                                                                               |
+| Jobs              | One job runs at a time; up to `--max-queue` (default 4, 0 to 1000) wait behind it, in arrival order, and more get 409 `busy: ...` with `Retry-After: 5`. A full queue is answered before the request body is read or parsed. A job stops when its client disconnects or on `POST /cancel`. `X-Job-Id` (request or generated) comes back on the response. |
+| Body size         | 512 MB by default (`--max-body-mb`, 1 or more); a larger body gets 413. Base64 makes the body about 4/3 the size of the audio file. While a job waits and runs, the server keeps only the decoded audio bytes, not the request body or its JSON. |
+| Input length      | 3600 s (one hour) by default; longer audio is a 400 (`the audio is longer than the 3600 s limit`). `--max-seconds S` (up to 86400) changes it; `GET /info` reports it as `max_seconds`. Audio under 10 ms is a 400 too. Lengths a file's header claims (an RF64 `ds64` chunk, FLAC `STREAMINFO`, an MP3 Xing tag) are not trusted: decoding reads what is actually there and stops at the limit. |
+| Memory            | Surveil's peak is set by the front end's output (8 harmonics × 264 bins × 86 frames a second): about 60 MB per minute of audio, so about 3.5 GB for an hour-long input, plus the request while it is read. Lower `--max-seconds` on a small machine. |
 
 ## `POST /transcribe`
 
@@ -40,7 +43,7 @@ Song Deck's `TranscriptionBridgeRequest`, plus the optional `context` the plan a
   "pitch_bends": true,         // optional: notes[].bend
   "model": "placeholder",      // optional: a model id from /info, or a stem name ("drums")
   "context": {                 // optional, every field optional
-    "key": "E minor",          // lowers out-of-key pitches; echoed as "key"
+    "key": "E minor",          // lowers out-of-key pitches; returned as "key", normalised (below)
     "tempo": 100,              // BPM; pulls note starts to the 16th-note grid; echoed as "tempo"
     "chords": [{ "symbol": "Em", "start": 0, "end": 2.4 }],  // lowers non-chord tones in each span
     "program": 34,             // General MIDI program reported on each note
@@ -52,6 +55,12 @@ Song Deck's `TranscriptionBridgeRequest`, plus the optional `context` the plan a
 ```
 
 The contract says WAV; the server sniffs the bytes, so FLAC and MP3 work too.
+
+`context.key` accepts names like `"A minor"`, `"Am"`, `"Eb"`, `"C# major"`, `"f# min"` or
+`"D dorian"`, and comes back in the response's `key` (and the MIDI file's key signature) in
+BackTrack's own spelling: one fixed name per tonic, then the mode. So `"C# major"` comes back as
+`"Db major"`, `"Gb"` as `"F# major"`, `"A# minor"` as `"Bb minor"` and `"Am"` as `"A minor"`;
+it is the same key, not an echo of the string sent.
 
 Response, Song Deck's `TranscriptionBridgeResponse` plus `model`:
 
@@ -67,7 +76,7 @@ Response, Song Deck's `TranscriptionBridgeResponse` plus `model`:
     }
   ],
   "tempo": 100,          // context.tempo, else estimated from the onsets (omitted below six notes)
-  "key": "E minor",      // context.key, else estimated (pitched models only)
+  "key": "E minor",      // context.key (normalised), else estimated (pitched models only)
   "model": "placeholder"
 }
 ```
@@ -76,8 +85,10 @@ Drum notes use General MIDI drum numbers (kick 36, snare 38, toms 45, closed hi-
 hi-hat 46, crash 49, ride 51), last 0.1 s and carry no `program`.
 
 Which model runs: `model` if given (an id, or a stem name, which picks the model for that
-stem), else the first model whose `audio.stems` includes `source`, trained models before
-placeholders.
+stem); else the server's default model, `serve --model X`, if X's `audio.stems` includes
+`source`; else the first model whose `audio.stems` includes `source`, trained models before
+placeholders. So `serve --model my-bass` makes `my-bass` the default for bass requests, while
+drums still go to a drum model.
 
 **Contract note.** `context` is optional and every field in it is optional. Song Deck adopted it
 in `TranscriptionBridgeRequest` as:
@@ -107,6 +118,7 @@ context?: {
   "sources": ["mix", "vocals", "bass", "drums", "piano", "guitar", "melody", "other"],
   "device": "CPU",
   "pitch_bends": true,
+  "max_seconds": 3600,             // the input length limit (--max-seconds)
   "context": ["key", "tempo", "chords", "program", "pitch_range", "monophonic"],
   "capabilities": ["AUDIO_TRANSCRIPTION", "AUDIO_TO_MIDI"]
 }
@@ -136,6 +148,12 @@ wait is the front end and the model:
 
 `{"job_id"?: "..."}` cancels that job, or every running and queued job. Answers 204 with
 `X-Cancelled-Jobs: <n>`. The cancelled request answers 409 `job cancelled (...)`.
+
+## Stopping the server
+
+Ctrl-C or SIGTERM stops it (jobs in progress answer 409 `job cancelled (the server is shutting
+down)`). `serve --watch-stdin` also stops it when standard input closes: the desktop apps start
+the server with a pipe to its stdin, so it goes when they do, even if they crash.
 
 ## Using it from Song Deck
 
