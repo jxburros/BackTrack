@@ -7,11 +7,26 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cerrno>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
+#include <cstdlib>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <random>
+#include <set>
+#include <thread>
+
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 namespace backtrack::http {
 
@@ -51,6 +66,80 @@ std::string host_name(const std::string & header) {
 bool is_loopback(const std::string & host) {
     std::string h = lower(host);
     return h == "127.0.0.1" || h == "localhost" || h == "::1" || h.rfind("127.", 0) == 0;
+}
+
+bool is_wildcard(const std::string & host) {
+    return host.empty() || host == "0.0.0.0" || host == "::" || host == "*";
+}
+
+std::string address_text(const sockaddr * sa) {
+    char buf[INET6_ADDRSTRLEN] = {0};
+    if (sa->sa_family == AF_INET) {
+        if (!inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in *>(sa)->sin_addr, buf, sizeof buf)) return "";
+    } else if (sa->sa_family == AF_INET6) {
+        if (!inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6 *>(sa)->sin6_addr, buf, sizeof buf)) return "";
+    } else {
+        return "";
+    }
+    return lower(buf);
+}
+
+// The Host names this machine answers to: loopback names, the bound address,
+// the host name (and name.local), and the addresses of its interfaces (or,
+// on Windows, those the host name resolves to). A page reached under any of
+// these is this machine's own; anything else may be a DNS-rebinding attack.
+std::set<std::string> own_host_names(const std::string & bound) {
+    std::set<std::string> names = {"localhost", "127.0.0.1", "::1", "localhost.localdomain"};
+    if (!is_wildcard(bound)) names.insert(lower(bound));
+    char host[256] = {0};
+    if (gethostname(host, sizeof host - 1) == 0 && host[0]) {
+        std::string h = lower(host);
+        names.insert(h);
+        if (h.find('.') == std::string::npos) names.insert(h + ".local");
+#ifdef _WIN32
+        addrinfo hints{}, *res = nullptr;
+        hints.ai_family = AF_UNSPEC;
+        if (getaddrinfo(host, nullptr, &hints, &res) == 0) {
+            for (addrinfo * a = res; a; a = a->ai_next)
+                if (a->ai_addr) names.insert(address_text(a->ai_addr));
+            freeaddrinfo(res);
+        }
+#endif
+    }
+#ifndef _WIN32
+    ifaddrs * list = nullptr;
+    if (getifaddrs(&list) == 0) {
+        for (ifaddrs * i = list; i; i = i->ifa_next)
+            if (i->ifa_addr) names.insert(address_text(i->ifa_addr));
+        freeifaddrs(list);
+    }
+#endif
+    names.erase("");
+    return names;
+}
+
+// Set by request_stop() (signal handlers, the stdin watcher); read by listen().
+std::atomic<bool> g_stop_requested{false};
+static_assert(std::atomic<bool>::is_always_lock_free, "request_stop() must be async-signal-safe");
+
+extern "C" void on_stop_signal(int) { g_stop_requested.store(true); }
+
+// Blocks until standard input reaches end of file (or fails). Reads the file descriptor or
+// handle, not stdin's FILE: a thread blocked in fgetc() holds stdin's lock, and exit() would
+// wait for it forever while flushing streams.
+void wait_for_stdin_eof() {
+    char buf[256];
+#ifdef _WIN32
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD got = 0;
+    while (in != INVALID_HANDLE_VALUE && in != nullptr && ReadFile(in, buf, sizeof buf, &got, nullptr) && got > 0) {}
+#else
+    for (;;) {
+        ssize_t got = ::read(0, buf, sizeof buf);
+        if (got > 0 || (got < 0 && errno == EINTR)) continue;
+        return;
+    }
+#endif
 }
 
 bool constant_time_equal(const std::string & a, const std::string & b) {
@@ -103,31 +192,42 @@ struct BridgeServer::Impl {
     Clock::time_point started = Clock::now();
     std::mutex mu;
     std::condition_variable cv;
-    std::map<std::string, std::shared_ptr<Job>> jobs;
-    int running = 0, queued = 0;
+    std::map<std::string, std::shared_ptr<Job>> jobs;   // running and waiting
+    std::deque<std::shared_ptr<Job>> waiting;           // first come, first served
+    int running = 0;
     long completed = 0, failed = 0, cancelled = 0, rejected = 0;
     std::atomic<bool> loading{false};
     std::atomic<bool> stopping{false};
     std::vector<std::string> origins;
+    std::set<std::string> own_names;                    // Host names that are this machine (own_host_names)
     std::map<std::string, std::string> page_types;   // "/path" -> Content-Type
     int port = 0;
+
+    // Host is one of this machine's names or an --allow-host name.
+    bool known_host(const std::string & header) const {
+        std::string name = host_name(header);
+        if (own_names.count(name)) return true;
+        for (const std::string & h : opt.allow_hosts)
+            if (lower(h) == name) return true;
+        return false;
+    }
+
+    bool host_allowed(const std::string & header) const {
+        if (known_host(header)) return true;
+        // Bound to a public interface with a key: the key protects it, whatever the name.
+        return !opt.token.empty() && !is_loopback(opt.host);
+    }
 
     bool origin_allowed(const std::string & origin, const httplib::Request & req) const {
         std::string o = strip_slash(origin);
         for (const std::string & a : origins)
             if (a == "*" || a == o) return true;
-        // The page this binary serves calls its own API from its own origin.
+        // The page this binary serves calls its own API from its own origin, but only under one
+        // of this machine's names: with the Host check relaxed (a key, a public bind), any Host
+        // gets here, and its "own" origin would be the attacker's.
         std::string host = req.get_header_value("Host");
-        return !host.empty() && (o == "http://" + lower(host) || o == "https://" + lower(host));
-    }
-
-    bool host_allowed(const std::string & header) const {
-        if (!is_loopback(opt.host)) return true;   // bound to a public interface: the token protects it
-        std::string name = host_name(header);
-        if (name == "localhost" || name == "127.0.0.1" || name == "::1" || name == "localhost.localdomain") return true;
-        for (const std::string & h : opt.allow_hosts)
-            if (lower(h) == name) return true;
-        return false;
+        if (host.empty() || !known_host(host)) return false;
+        return o == "http://" + lower(host) || o == "https://" + lower(host);
     }
 
     bool authorized(const httplib::Request & req) const {
@@ -136,6 +236,14 @@ struct BridgeServer::Impl {
         const std::string prefix = "Bearer ";
         if (auth.size() <= prefix.size() || lower(auth.substr(0, prefix.size())) != "bearer ") return false;
         return constant_time_equal(auth.substr(prefix.size()), opt.token);
+    }
+
+    // Running plus waiting jobs have filled the slot and the queue (with mu held).
+    bool full() const { return jobs.size() >= size_t(1) + size_t(std::max(0, opt.max_queue)); }
+
+    std::string busy_message() const {
+        return "busy: " + std::to_string(running) + " job running, " + std::to_string(waiting.size()) + " queued (queue limit " +
+               std::to_string(opt.max_queue) + "); retry later";
     }
 
     Json health() {
@@ -155,7 +263,7 @@ struct BridgeServer::Impl {
                 {"role", opt.role},
                 {"uptime_seconds", std::round(std::chrono::duration<double>(now - started).count() * 10) / 10},
                 {"auth_required", !opt.token.empty()},
-                {"jobs", {{"running", running}, {"queued", queued}, {"max_jobs", 1}, {"max_queue", opt.max_queue},
+                {"jobs", {{"running", running}, {"queued", waiting.size()}, {"max_jobs", 1}, {"max_queue", opt.max_queue},
                           {"completed", completed}, {"failed", failed}, {"cancelled", cancelled}, {"rejected", rejected}}},
                 {"active_jobs", active}};
     }
@@ -178,6 +286,8 @@ struct BridgeServer::Impl {
 BridgeServer::BridgeServer(ServerOptions options) : impl_(new Impl()) {
     Impl & s = *impl_;
     s.opt = std::move(options);
+    if (s.opt.max_queue < 0) throw BadInput("the queue limit must not be negative");
+    s.own_names = own_host_names(lower(s.opt.host));
     for (const std::string & o : s.opt.cors_origins)
         if (!o.empty()) s.origins.push_back(strip_slash(o));
 
@@ -186,7 +296,8 @@ BridgeServer::BridgeServer(ServerOptions options) : impl_(new Impl()) {
     s.svr.set_pre_routing_handler([this](const httplib::Request & req, httplib::Response & res) {
         Impl & s = *impl_;
         if (!s.host_allowed(req.get_header_value("Host"))) {
-            send_error(res, 403, "Host header not allowed (DNS-rebinding protection); start with --allow-host <name> if you use another host name");
+            send_error(res, 403, "Host header not allowed (DNS-rebinding protection); start with --allow-host <name> if you use "
+                                 "another host name, or with --api-key");
             return httplib::Server::HandlerResponse::Handled;
         }
         std::string origin = req.get_header_value("Origin");
@@ -197,7 +308,7 @@ BridgeServer::BridgeServer(ServerOptions options) : impl_(new Impl()) {
             }
             res.set_header("Access-Control-Allow-Origin", origin);
             res.set_header("Vary", "Origin");
-            res.set_header("Access-Control-Expose-Headers", "X-Job-Id, X-Model");
+            res.set_header("Access-Control-Expose-Headers", "X-Job-Id, X-Cancelled-Jobs, Retry-After");
         }
         if (req.method == "OPTIONS") {
             res.status = 204;
@@ -290,39 +401,60 @@ void BridgeServer::get(const std::string & path, std::function<Json()> handler) 
     });
 }
 
-void BridgeServer::job(const std::string & path, std::function<Work(const Json &)> prepare) {
-    impl_->svr.Post(path, [this, path, prepare](const httplib::Request & req, httplib::Response & res) {
+void BridgeServer::job(const std::string & path, std::function<Work(Json &)> prepare) {
+    impl_->svr.Post(path, [this, path, prepare](const httplib::Request & req, httplib::Response & res,
+                                                const httplib::ContentReader & content_reader) {
         Impl & s = *impl_;
-        if (s.stopping) {
-            res.set_header("Retry-After", "5");
-            return send_error(res, 503, "the server is shutting down");
-        }
-        if (s.loading) {
-            res.set_header("Retry-After", "5");
-            return send_error(res, 503, "the model is still loading");
-        }
-        Json body = Json::parse(req.body, nullptr, false);
-        if (body.is_discarded() || !body.is_object()) {
+        // Refusals before the body is read close the connection, so the body is never received.
+        auto refuse = [&](int status, const std::string & message) {
+            res.set_header("Connection", "close");
+            if (status == 409 || status == 503) res.set_header("Retry-After", "5");
+            send_error(res, status, message);
+        };
+        if (s.stopping) return refuse(503, "the server is shutting down");
+        if (s.loading) return refuse(503, "the model is still loading");
+        {
             std::lock_guard<std::mutex> lock(s.mu);
-            s.rejected++;
-            return send_error(res, 400, "the request body is not a JSON object");
+            if (s.full()) {
+                s.rejected++;
+                return refuse(409, s.busy_message());
+            }
         }
+        auto reject = [&](int status, const std::string & message) {
+            {
+                std::lock_guard<std::mutex> lock(s.mu);
+                s.rejected++;
+            }
+            send_error(res, status, message);
+        };
 
+        // The body, parsed, then freed: from here on only what prepare() keeps stays alive.
         Work work;
-        try {
-            work = prepare(body);
-        } catch (const HttpError & e) {
-            std::lock_guard<std::mutex> lock(s.mu);
-            s.rejected++;
-            return send_error(res, e.status, e.what());
-        } catch (const BadInput & e) {
-            std::lock_guard<std::mutex> lock(s.mu);
-            s.rejected++;
-            return send_error(res, 400, e.what());
-        } catch (const NotFound & e) {
-            std::lock_guard<std::mutex> lock(s.mu);
-            s.rejected++;
-            return send_error(res, 404, e.what());
+        {
+            Json body;
+            {
+                std::string text;
+                const size_t declared = size_t(std::strtoull(req.get_header_value("Content-Length").c_str(), nullptr, 10));
+                text.reserve(std::min(declared, s.opt.max_body_bytes));
+                if (!content_reader([&text](const char * data, size_t n) {
+                        text.append(data, n);
+                        return true;
+                    })) {
+                    if (res.status != 413) reject(400, "could not read the request body");
+                    return;  // 413: httplib answers it (the error handler words it)
+                }
+                body = Json::parse(text, nullptr, false);
+            }
+            if (body.is_discarded() || !body.is_object()) return reject(400, "the request body is not a JSON object");
+            try {
+                work = prepare(body);
+            } catch (const HttpError & e) {
+                return reject(e.status, e.what());
+            } catch (const BadInput & e) {
+                return reject(400, e.what());
+            } catch (const NotFound & e) {
+                return reject(404, e.what());
+            }
         }
 
         auto job = std::make_shared<Job>();
@@ -330,35 +462,41 @@ void BridgeServer::job(const std::string & path, std::function<Work(const Json &
         job->id = valid_job_id(requested) ? requested : random_id();
         job->path = path;
         {
+            // Admission and queueing in one step: the queue limit holds however requests interleave.
             std::lock_guard<std::mutex> lock(s.mu);
-            if (s.running >= 1 && s.queued >= s.opt.max_queue) {
+            if (s.stopping) {
                 s.rejected++;
-                return send_error(res, 409, "busy: " + std::to_string(s.running) + " job running, " + std::to_string(s.queued) +
-                                                " queued (queue limit " + std::to_string(s.opt.max_queue) + "); retry later");
+                res.set_header("Retry-After", "5");
+                return send_error(res, 503, "the server is shutting down");
+            }
+            if (s.full()) {
+                s.rejected++;
+                res.set_header("Retry-After", "5");
+                return send_error(res, 409, s.busy_message());
             }
             if (s.jobs.count(job->id)) job->id += "-" + random_id().substr(0, 4);
             s.jobs[job->id] = job;
-            s.queued++;
+            s.waiting.push_back(job);
         }
         res.set_header("X-Job-Id", job->id);
 
         auto gone = [&req, job]() { return job->cancelled.load() || req.is_connection_closed(); };
-        auto finish = [&](long Impl::*counter) {
-            std::lock_guard<std::mutex> lock(s.mu);
-            (s.*counter)++;
-            s.jobs.erase(job->id);
-            s.cv.notify_all();
+        auto cancelled_message = [&job]() {
+            return "job cancelled (" + (job->reason.empty() ? std::string("client disconnected") : job->reason) + ")";
         };
 
-        // Wait for the slot, still noticing cancellation and disconnects.
+        // Wait for the slot in arrival order, still noticing cancellation and disconnects
+        // (a disconnect has no event: look every 100 ms).
         {
             std::unique_lock<std::mutex> lock(s.mu);
-            while (s.running >= 1 && !gone()) s.cv.wait_for(lock, std::chrono::milliseconds(100));
-            s.queued--;
+            while (!gone() && !(s.running == 0 && s.waiting.front() == job)) s.cv.wait_for(lock, std::chrono::milliseconds(100));
+            s.waiting.erase(std::find(s.waiting.begin(), s.waiting.end(), job));
             if (gone()) {
+                s.jobs.erase(job->id);
+                s.cancelled++;
+                s.cv.notify_all();
                 lock.unlock();
-                finish(&Impl::cancelled);
-                return send_error(res, 409, "job cancelled (" + (job->reason.empty() ? std::string("client disconnected") : job->reason) + ")");
+                return send_error(res, 409, cancelled_message());
             }
             s.running++;
             job->state = "running";
@@ -373,34 +511,32 @@ void BridgeServer::job(const std::string & path, std::function<Work(const Json &
             job->fraction = std::max(0.0, std::min(1.0, fraction));
         };
 
-        auto release = [&]() {
+        // Frees the slot and counts the outcome in one step.
+        auto finish = [&](long Impl::*counter) {
             std::lock_guard<std::mutex> lock(s.mu);
             s.running--;
+            (s.*counter)++;
+            s.jobs.erase(job->id);
             s.cv.notify_all();
         };
         try {
             Json out = work(ctx);
-            release();
+            work = nullptr;  // what the job held (the audio) goes before the response is built
             finish(&Impl::completed);
             send_json(res, 200, out);
         } catch (const Cancelled &) {
-            release();
             finish(&Impl::cancelled);
-            send_error(res, 409, "job cancelled (" + (job->reason.empty() ? std::string("client disconnected") : job->reason) + ")");
+            send_error(res, 409, cancelled_message());
         } catch (const BadInput & e) {
-            release();
             finish(&Impl::rejected);
             send_error(res, 400, e.what());
         } catch (const NotFound & e) {
-            release();
             finish(&Impl::rejected);
             send_error(res, 404, e.what());
         } catch (const HttpError & e) {
-            release();
             finish(e.status >= 500 ? &Impl::failed : &Impl::rejected);
             send_error(res, e.status, e.what());
         } catch (const std::exception & e) {
-            release();
             finish(&Impl::failed);
             std::fprintf(stderr, "error: job %s failed: %s\n", job->id.c_str(), e.what());
             send_error(res, 500, std::string("job failed: ") + e.what());
@@ -420,7 +556,24 @@ bool BridgeServer::listen() {
         s.port = s.opt.port;
     }
     if (s.opt.on_listening) s.opt.on_listening(s.port);
-    return s.svr.listen_after_bind();
+    // The desktop apps hold a pipe to our stdin; when they go, so do we (even if they crash).
+    if (s.opt.watch_stdin) std::thread([] { wait_for_stdin_eof(); request_stop(); }).detach();
+    // request_stop() only sets a flag; this thread turns it into stop() (a stop() that lands
+    // before the accept loop starts closes the socket, and listen_after_bind() returns at once).
+    std::atomic<bool> done{false};
+    std::thread watcher([this, &done] {
+        while (!done.load()) {
+            if (stop_requested()) {
+                stop();
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    });
+    bool ok = stop_requested() || s.svr.listen_after_bind();
+    done = true;
+    watcher.join();
+    return ok || stop_requested();
 }
 
 void BridgeServer::stop() {
@@ -436,6 +589,27 @@ const Json * field(const Json & body, const char * name) {
     auto it = body.find(name);
     if (it == body.end() || it->is_null()) return nullptr;
     return &*it;
+}
+
+void request_stop() noexcept { g_stop_requested.store(true); }
+
+bool stop_requested() noexcept { return g_stop_requested.load(); }
+
+void install_stop_signals() {
+    std::signal(SIGINT, on_stop_signal);
+    std::signal(SIGTERM, on_stop_signal);
+}
+
+std::string take_string(Json & body, const char * name, bool required, const std::string & fallback) {
+    auto it = body.find(name);
+    if (it == body.end() || it->is_null()) {
+        if (required) throw BadInput(std::string("'") + name + "' is required");
+        return fallback;
+    }
+    if (!it->is_string()) throw BadInput(std::string("'") + name + "' must be a string");
+    std::string out = std::move(it->get_ref<std::string &>());
+    *it = nullptr;
+    return out;
 }
 
 std::string req_string(const Json & body, const char * name, bool required, const std::string & fallback) {
