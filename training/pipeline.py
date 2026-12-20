@@ -320,8 +320,12 @@ class Runner:
         if self.dry:
             return 0
         try:
+            # Its own process group on POSIX, like the background servers, so stop() can end it and
+            # everything it started (npm's node, the trainer's workers): main() turns Ctrl-C, SIGTERM
+            # and SIGHUP into KeyboardInterrupt and passes them on with stop(). On Windows Ctrl-C reaches
+            # the whole console anyway and stop() ends the tree with taskkill.
             self.child = subprocess.Popen(cmd, cwd=cwd, env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                          stdin=subprocess.DEVNULL, **self.popen_args())
+                                          stdin=subprocess.DEVNULL, **self.popen_args(new_group=not WINDOWS))
         except FileNotFoundError:
             raise StepFailed(f"could not start {cmd[0]!r}: not found (is it installed and on PATH?)")
         assert self.child.stdout
@@ -357,22 +361,42 @@ class Runner:
         finally:
             f.close()
 
-    def stop(self, proc) -> None:
+    def stop(self, proc, interrupt=False) -> None:
+        """Ends proc and its process group. interrupt: SIGINT first (what Ctrl-C would have sent;
+        the trainers then say how to resume), then SIGTERM, then SIGKILL."""
         if proc is None or proc.poll() is not None:
             return
         if WINDOWS:
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, check=False)
-        else:
             try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                return
-        try:
-            proc.wait(20)
-        except subprocess.TimeoutExpired:
-            if not WINDOWS:
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait(10)
+                proc.wait(20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(10)
+            return
+
+        def send(sig) -> None:
+            try:
+                os.killpg(proc.pid, sig)  # a group leader: the child and everything it started
+            except ProcessLookupError:  # the group is gone (or proc never led one): the process itself
+                try:
+                    proc.send_signal(sig)
+                except ProcessLookupError:
+                    pass
+            except PermissionError:
+                proc.send_signal(sig)
+
+        for sig, wait in ([(signal.SIGINT, 10)] if interrupt else []) + [(signal.SIGTERM, 20), (signal.SIGKILL, 10)]:
+            send(sig)
+            try:
+                proc.wait(wait)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        try:  # the group may outlive its leader (a grandchild that ignored the signal)
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
     def npm(self, script: str, args) -> int:
         return self.run([npm_cmd(self.cfg), "run", script, "--", *args], cwd=resolve(self.cfg["songdeck"]))
@@ -410,6 +434,17 @@ def free_gb(path: Path) -> float:
     while not p.exists():
         p = p.parent
     return shutil.disk_usage(p).free / 1e9
+
+
+def code_fingerprint() -> str:
+    """The training code's own files, by content: a git commit misses uncommitted edits, and the
+    desktop hub's bundled copy has no .git (git rev-parse then fails and says nothing), so the
+    contents decide. Only training/ trains the model (the binary's front end is mirrored in
+    training/frontend.py and checked by the parity step), and reading its few files is cheap."""
+    h = hashlib.sha1()
+    for f in sorted((REPO / "training").glob("*.py")):
+        h.update(f.name.encode() + b"\0" + f.read_bytes() + b"\0")
+    return h.hexdigest()
 
 
 def module_flags(cfg, module: str) -> str:
@@ -852,10 +887,7 @@ class Pipeline:
         # Performances with their scores: a re-judged take changes which windows are trusted.
         data = [[s["id"], [[p.get("id"), p.get("agreement"), p.get("judge"), len(p.get("windows") or [])]
                            for p in perf_list(s)]] for s in man["songs"]]
-        try:
-            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True, check=False).stdout.strip()
-        except OSError:  # no git (the desktop hub's bundled copy): the training code's own files decide
-            head = hashlib.sha1(b"".join(f.read_bytes() for f in sorted((REPO / "training").glob("*.py")))).hexdigest()
+        head = code_fingerprint()
         libs = [[str(d), len((read_json(d / "manifest.json", None) or {}).get("songs", []))] for d in self.library_dirs()]
         train = dict(self.cfg["train"])
         if not augment_copies(self.cfg):
@@ -967,7 +999,8 @@ class Pipeline:
     def has_test_performances(self) -> bool:
         man = self.manifest() or {"songs": []}
         ok = (lambda q: (q.get("parts") or {}).get(self.kind)) if self.pitched else (lambda q: True)
-        return any(ok(q) for s in man["songs"] if s.get("split") == self.cfg["evaluate"]["split"] for q in perf_list(s))
+        split = self.cfg["evaluate"]["split"]
+        return any(ok(q) for s in man["songs"] if split == "all" or s.get("split") == split for q in perf_list(s))
 
     def bad_set(self) -> Path | None:
         """evaluate.bad_recordings.dataset: real bad recordings in Song Deck's layout, never trained on."""
@@ -1010,8 +1043,9 @@ class Pipeline:
         def has_part(song):
             return any(st.get("drums") or st.get("stem") == "drums" if not self.pitched else st.get("stem") in self.stems
                        for st in song.get("stems") or [])
-        if not self.dry and man and not any(s.get("split") == "test" and has_part(s) for s in man["songs"]):
-            raise StepFailed(f"the dataset has no test songs with {self.kind} to score on yet: render more songs "
+        split = ec["split"]
+        if not self.dry and man and not any((split == "all" or s.get("split") == split) and has_part(s) for s in man["songs"]):
+            raise StepFailed(f"the dataset has no {split} songs with {self.kind} to score on yet: render more songs "
                              "(about a tenth of them are test songs; 50 or more is safe)")
         inputs = ["separated"]
         perf = ec["performed"]
@@ -1020,7 +1054,7 @@ class Pipeline:
             # audio: the clean stems are scored instead.
             want = set(KINDS[self.kind]["separated"])
             if not self.dry and man and not any(want & set((sg.get("separated") or {}).get("stems") or {})
-                                                for sg in man["songs"] if sg.get("split") == ec["split"]):
+                                                for sg in man["songs"] if split == "all" or sg.get("split") == split):
                 self.r.say(f"the dataset has no separated {'/'.join(sorted(want))} stems: scoring the clean stems instead")
                 inputs = ["stem"]
         if perf is True or (perf == "auto" and (self.dry and self.cfg["perform"]["enabled"] or not self.dry and self.has_test_performances())):
@@ -1743,7 +1777,12 @@ def main(argv=None) -> int:
         runs.mkdir(parents=True, exist_ok=True)
         lock.acquire(run_dir.name)
     if not WINDOWS:
-        signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+        # The children run in their own process groups (Runner.run): a terminal's Ctrl-C or hang-up, or a
+        # scheduler's SIGTERM, reaches the pipeline only, which stops the child (and its group) below.
+        def interrupted(*_):
+            raise KeyboardInterrupt()
+        signal.signal(signal.SIGTERM, interrupted)
+        signal.signal(signal.SIGHUP, interrupted)
     try:
         if not p.dry:
             run_dir.mkdir(parents=True, exist_ok=True)
@@ -1773,6 +1812,16 @@ def main(argv=None) -> int:
                     p.r.say(f"log: {log_path}")
                     p.r.say(f"fix it, then resume with: python3 -m training.pipeline --config {cfg['_path']} --run {run_dir.name}")
                 return 1
+            except KeyboardInterrupt:
+                raise
+            except BaseException as e:  # a bug or an unexpected error: recorded, so the step isn't left "running"
+                if p.r.child is not None:
+                    p.r.stop(p.r.child)
+                p.state["steps"][name] = {"status": "failed", "started": p.state["steps"][name]["started"],
+                                          "seconds": time.time() - t0, "error": f"{type(e).__name__}: {e}"}
+                p.save()
+                p.r.say(f"FAILED at step {name}: {type(e).__name__}: {e}")
+                raise
             finally:
                 if p.r.log:
                     p.r.log.close()
@@ -1787,7 +1836,7 @@ def main(argv=None) -> int:
         return 0
     except KeyboardInterrupt:
         if p.r.child is not None:
-            p.r.stop(p.r.child)
+            p.r.stop(p.r.child, interrupt=True)
         for name, st in p.state["steps"].items():
             if st.get("status") == "running":
                 st["status"] = "interrupted"
