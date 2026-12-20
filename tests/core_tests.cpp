@@ -753,6 +753,94 @@ void test_cli_args() {
     check(backtrack::cli::to_count("7", "--max-queue", 0, 10) == 7, "count parsed");
 }
 
+// Inputs fuzz/ found (fuzz/README.md): each one used to reach undefined behaviour or abort.
+void test_fuzz_regressions() {
+    // A float WAV may carry NaN and infinity: they decode as silence (they would spread through
+    // the resampler and front end, and PCM output would convert NaN to an integer).
+    backtrack::Audio f;
+    f.sample_rate = 22050;
+    f.channels = 1;
+    f.samples = sine(440, 0.1, 22050);
+    f.samples[10] = std::nanf("");
+    f.samples[20] = std::numeric_limits<float>::infinity();
+    f.samples[30] = -std::numeric_limits<float>::infinity();
+    std::vector<uint8_t> fw = backtrack::encode_wav(f, backtrack::WavFormat::float32);
+    backtrack::Audio fd = backtrack::decode_audio(fw.data(), fw.size());
+    bool finite = true;
+    for (float v : fd.samples) finite = finite && std::isfinite(v);
+    check(finite && fd.samples[10] == 0 && fd.samples[20] == 0 && fd.samples[30] == 0 && fd.samples[11] == f.samples[11],
+          "NaN and infinity in a float WAV decode as silence");
+
+    // MS-ADPCM whose delta grows until nibble * delta overflowed 32 bits in dr_wav (patched,
+    // third_party/dr_libs/README.md). The sanitizer build is what sees the overflow; here, the
+    // samples stay in range.
+    static const uint8_t adpcm[] = {
+        0x52, 0x49, 0x46, 0x46, 0x74, 0x24, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20,
+        0x32, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x44, 0xac, 0x00, 0x00, 0x80, 0x3e, 0x00, 0x00,
+        0x00, 0x04, 0x04, 0x00, 0x20, 0x00, 0xf4, 0x03, 0x07, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02,
+        0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4c, 0x61, 0x76, 0x66, 0x36, 0x30, 0x2e, 0x31,
+        0x36, 0x2e, 0x31, 0x30, 0x30, 0x00, 0x64, 0x61, 0x74, 0x61, 0x00, 0x24, 0x01, 0x00, 0x00, 0x00,
+        0x10, 0x77, 0x08, 0x52, 0x61, 0x76, 0xc2, 0x4e, 0x4d, 0xa3, 0x11, 0xd9, 0x96, 0x08, 0xc8, 0x99,
+        0x26, 0xfa, 0xaa, 0x6a, 0xd7, 0xe8, 0xac, 0x4a, 0x19, 0x0c
+    };
+    try {
+        backtrack::Audio a = backtrack::decode_audio(adpcm, sizeof adpcm);
+        bool in_range = true;
+        for (float v : a.samples) in_range = in_range && v >= -1.0f && v <= 1.0f;
+        check(in_range, "MS-ADPCM with a runaway delta decodes in range");
+    } catch (const backtrack::BadInput &) {
+        check(true, "MS-ADPCM with a runaway delta is refused");
+    }
+
+    // A GGUF header declaring a 4 TB tensor with no data behind it: ggml's reader would size an
+    // allocation from the claim and abort when it failed. Both loaders refuse it first.
+    ggml_init_params ip{};
+    ip.mem_size = 4 * ggml_tensor_overhead();
+    ip.no_alloc = true;
+    ggml_context * tctx = ggml_init(ip);
+    ggml_tensor * t = ggml_new_tensor_1d(tctx, GGML_TYPE_F32, int64_t(1) << 40);
+    ggml_set_name(t, "w");
+    gguf_context * g = gguf_init_empty();
+    gguf_set_val_str(g, "general.architecture", "surveil-cnn");
+    gguf_add_tensor(g, t);
+    std::vector<uint8_t> head(gguf_get_meta_size(g));
+    gguf_get_meta_data(g, head.data());
+    head.resize(head.size() + 64, 0);
+    gguf_free(g);
+    ggml_free(tctx);
+    expect_throw([&] { backtrack::GgufFile::open_memory(head.data(), head.size(), "huge.gguf"); },
+                 "GGUF claiming a 4 TB tensor refused (memory)");
+    const std::string path = (std::filesystem::temp_directory_path() / "backtrack-test-huge.gguf").string();
+    { std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char *>(head.data()), std::streamsize(head.size())); }
+    expect_throw([&] { backtrack::GgufFile::open(path, false); }, "GGUF claiming a 4 TB tensor refused (file)");
+    check(backtrack::GgufFile::open(path, true) != nullptr, "its metadata alone still reads");
+    std::filesystem::remove(path);
+
+    // A tensor of shape (2^48 + 1, 0, 11010056): no elements, so ggml's reader accepts it, but
+    // ggml_new_tensor skips the 0 when checking for overflow and asserts. Written by hand, since
+    // ggml cannot make such a tensor.
+    std::vector<uint8_t> zero = {'G', 'G', 'U', 'F'};
+    put_le(zero, 3, 4);                       // version
+    put_le(zero, 1, 8);                       // tensors
+    put_le(zero, 0, 8);                       // key-value pairs
+    put_le(zero, 1, 8);
+    zero.push_back('w');                      // name "w"
+    put_le(zero, 3, 4);                       // dimensions
+    put_le(zero, (uint64_t(1) << 48) + 1, 8);
+    put_le(zero, 0, 8);
+    put_le(zero, 11010056, 8);
+    put_le(zero, 0, 4);                       // F32
+    put_le(zero, 0, 8);                       // offset
+    zero.resize((zero.size() + 31) / 32 * 32, 0);
+    expect_throw([&] { backtrack::GgufFile::open_memory(zero.data(), zero.size(), "zero.gguf"); },
+                 "GGUF with a 0-dimension tensor ggml would overflow on refused");
+    // Listing a models folder reads without the data, which still makes the tensors.
+    const std::string zpath = (std::filesystem::temp_directory_path() / "backtrack-test-zero.gguf").string();
+    { std::ofstream(zpath, std::ios::binary).write(reinterpret_cast<const char *>(zero.data()), std::streamsize(zero.size())); }
+    expect_throw([&] { backtrack::GgufFile::open(zpath, true); }, "... and refused when only its metadata is read");
+    std::filesystem::remove(zpath);
+}
+
 } // namespace
 
 int main() {
@@ -769,6 +857,7 @@ int main() {
     test_malformed_gguf();
     test_note_overlaps();
     test_cli_args();
+    test_fuzz_regressions();
     std::printf("passed: %d, failed: %d\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

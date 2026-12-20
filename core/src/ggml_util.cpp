@@ -7,9 +7,67 @@
 #include "ggml.h"
 #include "gguf.h"
 
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+
 namespace backtrack {
 
+namespace {
+
+// Two ways a model file could abort the process (and the server) inside ggml's GGUF reader, found
+// by fuzz/: it sizes one allocation for every tensor the header declares before reading their
+// data, and ggml_init aborts when that allocation fails (a file claiming terabytes); and it
+// accepts a shape whose element count fits only because one dimension is 0, which
+// ggml_new_tensor's own overflow check (it skips dimensions of 0 and 1) then asserts on. So the
+// header is read first, without the tensors, and refused on either before the real read.
+// available: the bytes the file holds, or 0 to check only the shapes (a read without the
+// tensors' data still makes the tensors, so it needs that check too).
+void check_tensors(const gguf_context * meta, uint64_t available, const std::string & label) {
+    for (int64_t i = 0; i < gguf_get_n_tensors(meta); i++) {
+        const int64_t * ne = gguf_get_tensor_ne(meta, i);  // GGML_MAX_DIMS entries, all >= 0 here
+        int64_t elements = ne[0];
+        for (int d = 1; d < GGML_MAX_DIMS; d++) {
+            if (ne[d] <= 1) continue;  // as ggml_new_tensor counts them
+            if (INT64_MAX / ne[d] <= elements)
+                throw BadInput("GGUF " + label + ": tensor '" + gguf_get_tensor_name(meta, i) + "' has an impossible shape");
+            elements *= ne[d];
+        }
+    }
+    if (available == 0) return;
+    const uint64_t align = gguf_get_alignment(meta);
+    uint64_t need = gguf_get_data_offset(meta);
+    for (int64_t i = 0; i < gguf_get_n_tensors(meta); i++) {
+        const uint64_t size = gguf_get_tensor_size(meta, i);
+        const uint64_t padded = align ? (size + align - 1) / align * align : size;
+        if (padded < size || need > UINT64_MAX - padded) need = UINT64_MAX;
+        else need += padded;
+        if (need > available) break;
+    }
+    if (need > available)
+        throw BadInput("GGUF " + label + ": its tensors need more data than the file holds");
+}
+
+struct GgufFree {
+    void operator()(gguf_context * c) const { gguf_free(c); }
+};
+
+} // namespace
+
 std::unique_ptr<GgufFile> GgufFile::open(const std::string & path, bool meta_only) {
+    {
+        gguf_init_params head{};
+        head.no_alloc = true;
+        std::unique_ptr<gguf_context, GgufFree> meta(gguf_init_from_file(path.c_str(), head));
+        if (!meta) throw BadInput("cannot read GGUF file " + path);
+        uint64_t size = 0;
+        if (!meta_only) {
+            std::error_code ec;
+            size = std::filesystem::file_size(path, ec);
+            if (ec || size == 0) throw BadInput("cannot read GGUF file " + path);
+        }
+        check_tensors(meta.get(), size, path);
+    }
     std::unique_ptr<GgufFile> f(new GgufFile());
     f->path_ = path;
     gguf_init_params params{};
@@ -21,6 +79,14 @@ std::unique_ptr<GgufFile> GgufFile::open(const std::string & path, bool meta_onl
 }
 
 std::unique_ptr<GgufFile> GgufFile::open_memory(const void * data, size_t size, const std::string & label) {
+    {
+        gguf_init_params head{};
+        head.no_alloc = true;
+        std::unique_ptr<gguf_context, GgufFree> meta(gguf_init_from_buffer(data, size, head));
+        if (!meta) throw BadInput("cannot read GGUF data " + label);
+        if (size == 0) throw BadInput("cannot read GGUF data " + label);
+        check_tensors(meta.get(), size, label);
+    }
     std::unique_ptr<GgufFile> f(new GgufFile());
     f->path_ = label;
     gguf_init_params params{};

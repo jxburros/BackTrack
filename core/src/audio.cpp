@@ -147,6 +147,11 @@ Audio decode_audio(const uint8_t * data, size_t size, double max_seconds) {
     }
     if (a.samples.empty()) throw BadInput("the audio contains no samples");
     if (a.seconds() < kMinSeconds) throw BadInput("the audio is too short (under 10 ms)");
+    // A float WAV can carry NaN or infinity. Downstream one would spread through the resampler
+    // and the front end (no notes for a whole window), and writing it as PCM converts NaN to an
+    // integer (undefined). They become silence here, for every caller.
+    for (float & s : a.samples)
+        if (!std::isfinite(s)) s = 0.0f;
     return a;
 }
 
