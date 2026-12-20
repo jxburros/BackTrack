@@ -20,14 +20,22 @@ struct Audio {
     double seconds() const { return sample_rate ? double(frames()) / sample_rate : 0.0; }
 };
 
+// The default limit on input length (the apps' --max-seconds).
+constexpr double kDefaultMaxSeconds = 3600.0;
+
 // Format detected from the bytes (RIFF/RF64/W64 WAV, fLaC, or MP3 with or
 // without an ID3 tag), not from a file name. Throws BadInput on anything it
-// cannot decode, on empty audio and on files longer than max_seconds.
-Audio decode_audio(const uint8_t * data, size_t size, double max_seconds = 3600.0);
-Audio load_audio_file(const std::string & path, double max_seconds = 3600.0);
+// cannot decode, on empty audio (or under 10 ms) and on files longer than
+// max_seconds.
+// Decodes block by block: memory follows the audio actually present (and
+// max_seconds), never the length a header claims.
+Audio decode_audio(const uint8_t * data, size_t size, double max_seconds = kDefaultMaxSeconds);
+Audio load_audio_file(const std::string & path, double max_seconds = kDefaultMaxSeconds);
 
-// Average of all channels.
+// Average of all channels. The second form takes the samples over (no
+// copy for mono) and leaves `audio` empty.
 std::vector<float> to_mono(const Audio & audio);
+std::vector<float> to_mono(Audio && audio);
 
 // Band-limited resampling (Kaiser-windowed sinc, 32 zero crossings at the
 // lower of the two rates). Returns the input unchanged when the rates match.
