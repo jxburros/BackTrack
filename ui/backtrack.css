@@ -59,6 +59,12 @@
   --bt-flash: #ff6a00;
   --bt-danger: #ff5a4a;
   --bt-focus: #ffd400;
+  --bt-rec: #ff5a4a;
+  /* The piano roll: every theme sets these, or it inherits xerox-riot's light paper. */
+  --bt-roll-bg: #161614;
+  --bt-grid: #2b2b27;
+  --bt-grid-strong: #5c5949;
+  --bt-note-dim: #6b6656;
   --bt-display: var(--bt-font-stencil);
   --bt-grain-opacity: 0.09;
 }
