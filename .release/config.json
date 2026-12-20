@@ -27,6 +27,16 @@
           "path": "package-lock.json",
           "format": "json",
           "key": "packages..version"
+        },
+        {
+          "path": "desktop/package-lock.json",
+          "format": "json",
+          "key": "version"
+        },
+        {
+          "path": "desktop/package-lock.json",
+          "format": "json",
+          "key": "packages..version"
         }
       ],
       "notes": ".release/notes/{app}/{version}.md",
