@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::DialogExt;
 
@@ -43,12 +43,15 @@ pub struct Settings {
     pub versions: std::collections::BTreeMap<String, String>,
 }
 
+// Cheap on purpose: every command that takes the settings deserializes them, and a missing
+// field comes from here. Looking for Song Deck and ACE-Step walks the home folder, so that
+// happens only when it's needed (see `detect`).
 impl Default for Settings {
     fn default() -> Self {
         let home = home();
         Settings {
-            songdeck: find_songdeck().map(path_str).unwrap_or_default(),
-            acestep: find_acestep().map(path_str).unwrap_or_default(),
+            songdeck: String::new(),
+            acestep: String::new(),
             use_acestep: true,
             python: String::new(),
             data: home
@@ -81,6 +84,7 @@ struct Job {
     lines: Vec<String>,
     dropped: usize, // lines dropped from the front, so offsets stay stable
     exit: Option<i32>,
+    stopped: bool, // STOP was pressed: however it ended, the page says "Stopped"
 }
 
 #[derive(Default)]
@@ -160,9 +164,22 @@ fn reg_value(out: &str) -> String {
 /// On Windows the app keeps the PATH it was started with, so a Python or uv installed since
 /// is missing from it: the registry's PATH (user and system) and the folders those installers
 /// use are added.
+static SEARCH_PATH: Mutex<Option<String>> = Mutex::new(None);
+
 fn search_path() -> String {
-    static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    PATH.get_or_init(|| {
+    let mut cached = SEARCH_PATH.lock().unwrap();
+    cached.get_or_insert_with(read_search_path).clone()
+}
+
+/// Reads the PATH again (CHECK SETUP does), so a Python, Node.js or uv installed while the hub
+/// is open is found without restarting it.
+fn refresh_search_path() {
+    let fresh = read_search_path();
+    *SEARCH_PATH.lock().unwrap() = Some(fresh);
+}
+
+fn read_search_path() -> String {
+    {
         let mut parts: Vec<String> = Vec::new();
         let mut add = |s: &str| {
             for p in std::env::split_paths(s) {
@@ -236,8 +253,7 @@ fn search_path() -> String {
         std::env::join_paths(parts.iter())
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default()
-    })
-    .clone()
+    }
 }
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -270,16 +286,25 @@ fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 
 // ---------------------------------------------------------------------------- settings
 
+/// The saved settings. The first time (nothing saved yet, or no Song Deck or ACE-Step folder in
+/// them) the folders are looked for, once; the page saves what it gets back.
 #[tauri::command]
-pub fn train_settings(app: AppHandle) -> Settings {
-    settings_path(&app)
+pub async fn train_settings(app: AppHandle) -> Settings {
+    let mut s: Settings = settings_path(&app)
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if s.songdeck.trim().is_empty() {
+        s.songdeck = detect(Find::SongDeck, false).map(path_str).unwrap_or_default();
+    }
+    if s.acestep.trim().is_empty() {
+        s.acestep = detect(Find::AceStep, false).map(path_str).unwrap_or_default();
+    }
+    s
 }
 
 #[tauri::command]
-pub fn train_save(app: AppHandle, settings: Settings) -> Result<(), String> {
+pub async fn train_save(app: AppHandle, settings: Settings) -> Result<(), String> {
     let p = settings_path(&app).ok_or("no folder for the settings")?;
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
@@ -364,27 +389,58 @@ fn is_acestep(d: &std::path::Path) -> bool {
 }
 
 /// A Song Deck checkout (the one with `dataset:render`), preferring one that is set up.
-fn find_songdeck() -> Option<PathBuf> {
-    let found: Vec<PathBuf> = candidate_dirs(3).into_iter().filter(|d| is_songdeck(d)).collect();
-    found.iter().find(|d| d.join("node_modules").is_dir()).or(found.first()).cloned()
+fn find_songdeck(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let found: Vec<&PathBuf> = dirs.iter().filter(|d| is_songdeck(d)).collect();
+    found.iter().find(|d| d.join("node_modules").is_dir()).or(found.first()).map(|d| (*d).clone())
 }
 
-fn find_acestep() -> Option<PathBuf> {
-    let found: Vec<PathBuf> = candidate_dirs(3).into_iter().filter(|d| is_acestep(d)).collect();
-    found.iter().find(|d| d.join(".venv").is_dir()).or(found.first()).cloned()
+fn find_acestep(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let found: Vec<&PathBuf> = dirs.iter().filter(|d| is_acestep(d)).collect();
+    found.iter().find(|d| d.join(".venv").is_dir()).or(found.first()).map(|d| (*d).clone())
+}
+
+#[derive(Clone, Copy)]
+enum Find {
+    SongDeck,
+    AceStep,
+}
+
+/// What the last look through the home folder found: (Song Deck, ACE-Step).
+type Found = (Option<PathBuf>, Option<PathBuf>);
+static FOUND: Mutex<Option<Found>> = Mutex::new(None);
+
+/// A Song Deck or ACE-Step folder, looked for under the usual folders (thousands of them, so
+/// once: the answer is kept). With `again`, looks again (CHECK SETUP, when the one set is gone).
+/// Never call this on the main thread: only from async commands.
+fn detect(what: Find, again: bool) -> Option<PathBuf> {
+    let mut found = FOUND.lock().unwrap();
+    let still = |p: &Option<PathBuf>, ok: fn(&std::path::Path) -> bool| p.as_ref().is_none_or(|d| ok(d));
+    let stale = found
+        .as_ref()
+        .is_some_and(|(sd, ace)| !still(sd, is_songdeck) || !still(ace, is_acestep));
+    if found.is_none() || again || stale {
+        let dirs = candidate_dirs(3);
+        *found = Some((find_songdeck(&dirs), find_acestep(&dirs)));
+    }
+    let (sd, ace) = found.clone().unwrap_or_default();
+    match what {
+        Find::SongDeck => sd,
+        Find::AceStep => ace,
+    }
 }
 
 /// The settings with what's missing or wrong found automatically: a Song Deck or ACE-Step
-/// folder that isn't set (or isn't there any more) is looked for, so nobody has to.
-fn resolved(s: &Settings) -> Settings {
+/// folder that isn't set (or isn't there any more) is looked for, so nobody has to. With
+/// `again`, a look kept from before is not trusted (CHECK SETUP).
+fn resolved(s: &Settings, again: bool) -> Settings {
     let mut s = s.clone();
     if !is_songdeck(&expand(&s.songdeck)) {
-        if let Some(p) = find_songdeck() {
+        if let Some(p) = detect(Find::SongDeck, again) {
             s.songdeck = path_str(p);
         }
     }
     if s.use_acestep && !expand(&s.acestep).is_dir() {
-        if let Some(p) = find_acestep() {
+        if let Some(p) = detect(Find::AceStep, again) {
             s.acestep = path_str(p);
         }
     }
@@ -496,12 +552,29 @@ fn minor(version: &str) -> u32 {
     version.split('.').nth(1).and_then(|m| m.parse().ok()).unwrap_or(0)
 }
 
+/// A candidate as something the probe can run. A `.bat` or `.cmd` (pyenv-win's shims) can't
+/// take the probe's newlines as an argument on Windows, so it is asked, in one line, for the
+/// interpreter it runs, and that is probed instead.
+fn runnable(c: &Cand) -> Option<(PathBuf, Vec<String>)> {
+    let ext = c.prog.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if ext != "bat" && ext != "cmd" {
+        return Some((c.prog.clone(), c.args.clone()));
+    }
+    let out = command(&c.prog).args(&c.args).args(["-c", "import sys;print(sys.executable)"]).output().ok()?;
+    let exe = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    exe.is_file().then_some((exe, Vec::new()))
+}
+
 fn probe_python(s: &Settings) -> Result<PythonInfo, String> {
     let mut tried = Vec::new();
     let mut best: Option<PythonInfo> = None;
     let mut seen: Vec<String> = Vec::new();
     for c in python_candidates(s) {
-        let out = command(&c.prog).args(&c.args).args(["-c", PROBE]).output();
+        let Some((prog, args)) = runnable(&c) else {
+            tried.push(c.label);
+            continue;
+        };
+        let out = command(&prog).args(&args).args(["-c", PROBE]).output();
         let info = out.ok().and_then(|o| serde_json::from_slice::<PythonInfo>(&o.stdout).ok());
         let Some(info) = info else {
             tried.push(c.label);
@@ -536,7 +609,8 @@ fn acestep_up() -> bool {
 
 #[tauri::command]
 pub async fn train_check(app: AppHandle, settings: Settings) -> Vec<Check> {
-    let s = resolved(&settings);
+    refresh_search_path();
+    let s = resolved(&settings, true);
     let found = |was: &str, now: &str| -> &'static str {
         if was.trim() != now.trim() { " (found automatically)" } else { "" }
     };
@@ -875,7 +949,7 @@ fn model_version(app: &AppHandle, s: &Settings) -> Result<String, String> {
 
 /// For the page: each kind's newest released version and the suggested next one.
 #[tauri::command]
-pub fn train_versions(app: AppHandle) -> serde_json::Value {
+pub async fn train_versions(app: AppHandle) -> serde_json::Value {
     let mut out = serde_json::Map::new();
     for k in KINDS {
         let released = released_versions(&app, k).last().map(|(a, b, c)| format!("{a}.{b}.{c}"));
@@ -963,7 +1037,7 @@ pub async fn train_start(
     settings: Settings,
     resume: bool,
 ) -> Result<(), String> {
-    let settings = resolved(&settings);
+    let settings = resolved(&settings, false);
     let dir = trainer_dir(&app)
         .filter(|d| d.join("training").is_dir())
         .ok_or("the training code is missing: reinstall BackTrack")?;
@@ -1005,7 +1079,7 @@ pub async fn train_start_queue(
     settings: Settings,
     resume: bool,
 ) -> Result<(), String> {
-    let settings = resolved(&settings);
+    let settings = resolved(&settings, false);
     let dir = trainer_dir(&app)
         .filter(|d| d.join("training").join("queue.py").is_file())
         .ok_or("the training code is missing or too old: reinstall BackTrack")?;
@@ -1074,6 +1148,9 @@ fn uv_install() -> Step {
     })
 }
 
+/// The file in a venv that says BackTrack made it (only such a venv is ever deleted).
+const VENV_MARK: &str = ".backtrack-venv";
+
 /// A Python 3.12 environment with PyTorch for the training, in the data folder's `venv` (the
 /// setup check looks there). uv fetches Python 3.12 itself if the computer has none, and
 /// PyTorch comes in the build that fits: CUDA with an NVIDIA GPU, the default on a Mac, else CPU.
@@ -1086,8 +1163,16 @@ fn python_install(s: &Settings) -> Vec<Step> {
     {
         let venv = venv.clone();
         steps.push(Box::new(move || {
-            if venv.join("pyvenv.cfg").is_file() {
-                let _ = std::fs::remove_dir_all(&venv); // ours, from an earlier try
+            if venv.join(VENV_MARK).is_file() {
+                // Ours, from an earlier try: start again.
+                std::fs::remove_dir_all(&venv)
+                    .map_err(|e| format!("can't remove the earlier {}: {e}", venv.display()))?;
+            } else if std::fs::read_dir(&venv).is_ok_and(|mut d| d.next().is_some()) {
+                // Never delete a folder BackTrack didn't make (it may be someone's own venv).
+                return Err(format!(
+                    "{} is already there and wasn't made by BackTrack: if it is a Python with PyTorch, choose its python as the Python above; otherwise move it away (or choose another training data folder) and Install again",
+                    venv.display()
+                ));
             }
             let mut c = command(uv()?);
             c.args(["venv", "--python", "3.12"]).arg(&venv);
@@ -1096,7 +1181,11 @@ fn python_install(s: &Settings) -> Vec<Step> {
     }
     {
         let py = py.clone();
+        let venv = venv.clone();
         steps.push(Box::new(move || {
+            // uv made the venv: mark it as BackTrack's, so a later Install may replace it.
+            std::fs::write(venv.join(VENV_MARK), "made by BackTrack's TRAIN setup; safe to delete with this folder\n")
+                .map_err(|e| format!("can't write in {}: {e}", venv.display()))?;
             let mut c = command(uv()?);
             c.args(["pip", "install", "--python"]).arg(&py).arg("numpy");
             Ok(c)
@@ -1121,7 +1210,7 @@ pub async fn train_fix(
     settings: Settings,
     fix: String,
 ) -> Result<(), String> {
-    let settings = resolved(&settings);
+    let settings = resolved(&settings, false);
     match fix.as_str() {
         "uv-install" => return spawn_chain(&state, &fix, vec![uv_install()]),
         "python-install" => {
@@ -1151,7 +1240,7 @@ pub async fn train_fix(
 /// for it to stop never holds up the window.
 #[tauri::command]
 pub async fn train_stop(state: tauri::State<'_, Trainer>) -> Result<(), ()> {
-    stop(&state);
+    stop(&state, Duration::from_secs(10));
     Ok(())
 }
 
@@ -1164,7 +1253,23 @@ fn ended(state: &Trainer) -> bool {
     }
 }
 
-pub fn stop(state: &Trainer) {
+/// Waits until the job has ended or `until` has passed; whether it ended.
+fn wait_ended(state: &Trainer, until: Instant) -> bool {
+    loop {
+        if ended(state) {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Stops the job: asks it to stop the way Ctrl-C would (the pipeline records where it stopped,
+/// and stops what it started), gives it `patience` to do so, then kills what is left. Quitting
+/// the hub uses a short patience, so the window never hangs on it.
+pub fn stop(state: &Trainer, patience: Duration) {
     let pid = {
         let mut job = state.job.lock().unwrap();
         job.queue.clear();
@@ -1172,36 +1277,69 @@ pub fn stop(state: &Trainer) {
         if c.try_wait().ok().flatten().is_some() {
             return;
         }
-        c.id()
+        let pid = c.id();
+        job.stopped = true;
+        pid
     };
+    let deadline = Instant::now() + patience;
     #[cfg(unix)]
     {
-        // The job runs in its own process group (see spawn): SIGTERM to the group, so the
+        // The job runs in its own process group (see next_step): SIGTERM to the group, so the
         // pipeline records where it stopped and what it started stops too; SIGKILL if it lingers.
         let Ok(pgid) = i32::try_from(pid) else { return };
         if pgid <= 1 {
             return;
         }
         unsafe { libc::kill(-pgid, libc::SIGTERM) };
-        for _ in 0..50 {
-            if ended(state) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(200));
+        if wait_ended(state, deadline) {
+            return;
         }
         unsafe { libc::kill(-pgid, libc::SIGKILL) };
     }
     #[cfg(windows)]
     {
+        // Ctrl-C to the job's (hidden) console first: Python raises KeyboardInterrupt, so the
+        // pipeline records where it stopped; then the whole tree is ended if it lingers.
+        if interrupt_console(pid) && wait_ended(state, deadline) {
+            return;
+        }
         let _ = command("taskkill")
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .status();
     }
-    for _ in 0..50 {
-        if ended(state) {
-            return;
+    wait_ended(state, Instant::now() + Duration::from_secs(1));
+}
+
+/// Sends Ctrl-C to the console of process `pid` (each job has its own console, hidden by
+/// CREATE_NO_WINDOW), the way pressing Ctrl-C in its window would. Whether it was sent.
+#[cfg(windows)]
+fn interrupt_console(pid: u32) -> bool {
+    type Handler = unsafe extern "system" fn(u32) -> i32;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(pid: u32) -> i32;
+        fn FreeConsole() -> i32;
+        fn SetConsoleCtrlHandler(handler: Option<Handler>, add: i32) -> i32;
+        fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
+    }
+    // The event reaches every process on that console, this one too while it is attached: this
+    // handler says "handled", so the hub never exits on it. (A handler, unlike ignoring Ctrl-C
+    // outright, isn't inherited by the jobs started later, which must still get theirs.)
+    unsafe extern "system" fn swallow(_event: u32) -> i32 {
+        1
+    }
+    const CTRL_C_EVENT: u32 = 0;
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap();
+    unsafe {
+        SetConsoleCtrlHandler(Some(swallow), 1);
+        FreeConsole(); // the hub is a GUI program and has none; attaching needs it to have none
+        if AttachConsole(pid) == 0 {
+            return false;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let sent = GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) != 0;
+        FreeConsole();
+        sent
     }
 }
 
@@ -1221,6 +1359,7 @@ pub struct Progress {
     best: Option<serde_json::Value>, // the best model so far, its Song Deck plugin and whether it's installed
     queue: Option<Vec<(String, String)>>, // during a queue: (kind, status) of each entry
     shown: String,                        // the kind whose run is shown (a queue's current one)
+    stopped: bool,                        // ended because STOP was pressed (or the hub quit)
 }
 
 /// Song Deck's plugins folder for plugins you add: <data dir>/plugins, the data dir being
@@ -1233,11 +1372,23 @@ fn songdeck_plugins_dir() -> PathBuf {
         .join("plugins")
 }
 
+/// A plugin id that is safe as one folder name: letters, digits, '.', '_' and '-', not "." or
+/// "..". (It comes from best.json and names the folder INSTALL replaces.)
+fn valid_plugin_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// runs/best's Song Deck plugin folder (the pipeline's report step writes it): (id, folder).
 fn best_plugin(s: &Settings) -> Option<(String, PathBuf)> {
     let best = runs_dir(s).join("best");
     let info: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(best.join("best.json")).ok()?).ok()?;
     let id = info["plugin"].as_str()?.to_string();
+    if !valid_plugin_id(&id) {
+        return None;
+    }
     let dir = best.join("songdeck-plugin").join(&id);
     dir.join("songdeck-plugin.json").is_file().then_some((id, dir))
 }
@@ -1268,10 +1419,15 @@ fn best_info(s: &Settings) -> Option<serde_json::Value> {
 /// replacing an earlier one with the same id. Song Deck then lists it under Settings → Plugins.
 #[tauri::command]
 pub async fn train_install(settings: Settings) -> Result<String, String> {
-    let settings = resolved(&settings);
+    let settings = resolved(&settings, false);
     let (id, src) = best_plugin(&settings).ok_or("no trained model to install yet: finish a training run first")?;
-    let dest = songdeck_plugins_dir().join(&id);
-    let tmp = songdeck_plugins_dir().join(format!(".{id}.installing"));
+    let plugins = songdeck_plugins_dir();
+    let dest = plugins.join(&id);
+    // best_plugin checked the id; this is the last guard before a folder is replaced.
+    if !valid_plugin_id(&id) || dest.parent() != Some(plugins.as_path()) {
+        return Err(format!("the model's plugin id {id:?} is not a plain folder name: not installed"));
+    }
+    let tmp = plugins.join(format!(".{id}.installing"));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| format!("can't write to {}: {e}", tmp.display()))?;
     for entry in std::fs::read_dir(&src).map_err(|e| e.to_string())? {
@@ -1308,7 +1464,7 @@ pub async fn train_poll(
     settings: Settings,
     since: usize,
 ) -> Result<Progress, ()> {
-    let (running, kind, exit, lines, next) = {
+    let (running, kind, exit, lines, next, stopped) = {
         let mut job = state.job.lock().unwrap();
         let ended = job.child.as_mut().and_then(|c| c.try_wait().ok().flatten());
         if let Some(st) = ended {
@@ -1332,6 +1488,7 @@ pub async fn train_poll(
             job.exit,
             job.lines[start..].to_vec(),
             job.dropped + job.lines.len(),
+            job.stopped,
         )
     };
     // During a queue (and after it) the run shown is the queue's current kind's.
@@ -1380,12 +1537,23 @@ pub async fn train_poll(
         best: best_info(&settings),
         queue,
         shown: crate::train::kind(&settings).to_string(),
+        stopped,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{next_version, parse_version};
+    use super::{next_version, parse_version, valid_plugin_id};
+
+    #[test]
+    fn plugin_ids_are_one_plain_folder_name() {
+        for ok in ["backtrack-surveil-drums", "a.b_c-1", "x"] {
+            assert!(valid_plugin_id(ok), "{ok:?}");
+        }
+        for bad in ["", ".", "..", "../x", "a/b", "a\\b", "/abs", "C:x", "a b", "é"] {
+            assert!(!valid_plugin_id(bad), "{bad:?}");
+        }
+    }
 
     #[test]
     fn model_versions_are_plain_semver() {

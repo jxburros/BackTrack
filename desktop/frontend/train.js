@@ -231,10 +231,29 @@
     return p.summary || (p.promote ? 'Better than the previous best: kept in runs/best.' : 'Not better than the previous best.');
   }
 
+  // Polling: often while something runs and TRAIN is shown, every few seconds while it runs out
+  // of sight (the shell moves a setup fix on to its next step only when asked), and not at all
+  // when nothing runs and TRAIN isn't shown.
+  const shownNow = () => !$('view-train').hidden && document.visibilityState !== 'hidden';
+  let polling = false, again = false;
+  function schedule(running) {
+    clearTimeout(timer);
+    timer = null;
+    if (running) timer = setTimeout(poll, shownNow() ? 700 : 3000);
+    else if (shownNow()) timer = setTimeout(poll, 3000);
+  }
+  window.addEventListener('bt-view', (e) => { if (e.detail === 'train' && settings) poll(); });
+  document.addEventListener('visibilitychange', () => { if (shownNow() && settings) poll(); });
+
   async function poll() {
     clearTimeout(timer);
+    timer = null;
+    if (polling) { again = true; return; }
+    polling = true;
     let p;
-    try { p = await invoke('train_poll', { settings, since: next }); } catch { timer = setTimeout(poll, 2000); return; }
+    try { p = await invoke('train_poll', { settings, since: next }); } catch { polling = false; timer = setTimeout(poll, 2000); return; }
+    polling = false;
+    if (again) { again = false; poll(); return; }
     const log = $('t-log');
     if (p.lines.length) {
       const atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 8;
@@ -257,16 +276,19 @@
         : p.kind === 'queue' ? queued + `Now: ${shown}, run ${p.run || '(waiting for its start time)'}. Keep BackTrack open.`
         : 'Training: run ' + (p.run || '') + '. Keep BackTrack open.';
     } else if (wasRunning && p.exit !== null) {
+      // Stopped: STOP was pressed, whatever the exit code (on Windows a process that had to be
+      // ended reports 1, not 130).
+      const stopped = p.stopped || p.exit === 130;
       $('t-status').textContent = p.kind === 'queue'
         ? queued + (p.exit === 0 ? 'Every run finished.'
-          : p.exit === 130 ? 'Stopped. Resume the queue continues it.'
+          : stopped ? 'Stopped. Resume the queue continues it.'
           : 'A run failed (the lines below say why); the others ran. Fix it, then Resume the queue to retry it.')
         : p.exit === 0
         ? (fixing ? 'Done. Check setup again.' : 'Run finished.')
-        : p.exit === 130 ? 'Stopped. Resume last run continues it.'
+        : stopped ? (fixing ? 'Stopped. Install again when you are ready.' : 'Stopped. Resume last run continues it.')
         : 'It stopped with an error (code ' + p.exit + '): the last lines below say why. Fix it, then Resume last run.';
       wasRunning = false;
-      if (fixing) check();
+      if (fixing && !stopped) check();
     }
 
     const steps = $('t-steps');
@@ -284,15 +306,16 @@
       $('t-report').textContent = p.report;
       $('t-verdict').textContent = verdict(p.summary);
     }
-    timer = setTimeout(poll, p.running ? 700 : 3000);
+    schedule(p.running);
   }
 
   (async () => {
+    // Asked once; the first time it looks for Song Deck and ACE-Step (in the background).
     settings = await invoke('train_settings');
     try { versions = await invoke('train_versions'); } catch { /* an older shell: no suggestions */ }
     // A kind without a chosen version gets the suggestion, saved, so it stays put across updates.
     const missing = Object.keys(versions).filter((k) => !(settings.versions || {})[k]);
-    if (missing.length) {
+    if (missing.length || settings.songdeck || settings.acestep) {
       settings.versions = { ...(settings.versions || {}) };
       for (const k of missing) settings.versions[k] = versions[k].suggested;
       try { await invoke('train_save', { settings }); } catch { /* the next start says why */ }
