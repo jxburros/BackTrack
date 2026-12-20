@@ -3,7 +3,7 @@
 ![BUILD IT. Three lines: npm ci, cmake -B build, cmake --build build -j](images/banner-building.jpg)
 
 Needs CMake 3.16+, a C++17 compiler, Git, and Node.js/npm (only to fetch ggml). Python 3 runs
-the smoke test.
+the smoke tests.
 
 ```bash
 npm ci                      # fetches and verifies the pinned ggml (scripts/install-vendor.js)
@@ -11,6 +11,7 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build      # unit tests
 python3 scripts/smoke-test.py   # CLI and HTTP server, end to end
+python3 scripts/smoke-test-explode.py   # the same for backtrack-explode
 ```
 
 ## ggml
@@ -46,6 +47,46 @@ cmake -B build -DBACKTRACK_VULKAN=ON     # or BACKTRACK_CUDA, BACKTRACK_METAL, B
 is the best available).
 
 For a portable CPU build (CI, releases) add `-DGGML_NATIVE=OFF`.
+
+## CPU features
+
+A default build (`GGML_NATIVE=ON`) uses every instruction the building machine has, so it runs
+there but maybe not on an older computer. The release archives and the desktop installers for
+x64 (Windows, Linux, Intel macOS) are built with `-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON
+-DGGML_FMA=ON -DGGML_F16C=ON` (`release.yml`, `desktop.yml`), so they need AVX2, FMA and F16C:
+Intel Core from Haswell (2013) on, AMD from Excavator (2015) and Zen (2017) on. There is no
+fallback at run time; on a CPU without them the binary stops with an error at start-up. The
+Apple Silicon build has no such requirement.
+
+For an older x64 CPU, build from source on that machine (the default `GGML_NATIVE=ON` picks what
+it has), or build a portable binary without those instructions:
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF \
+  -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF    # AVX only (Sandy Bridge, 2011, and later)
+# add -DGGML_AVX=OFF for SSE only (any x64 CPU); slower, the notes are the same
+```
+
+## Sanitizers
+
+CI also builds on Linux with AddressSanitizer and UndefinedBehaviorSanitizer and runs the unit
+tests and both smoke tests (`ci.yml`, the `sanitizers` job). To do the same:
+
+```bash
+flags="-fsanitize=address,undefined -fno-omit-frame-pointer"
+cmake -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF \
+  -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags" \
+  -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+cmake --build build-asan -j
+export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
+./build-asan/backtrack-tests
+ASAN_OPTIONS=detect_leaks=0 python3 scripts/smoke-test.py build-asan/backtrack-surveil
+ASAN_OPTIONS=detect_leaks=0 python3 scripts/smoke-test-explode.py build-asan/backtrack-explode
+```
+
+Leak detection is on for the unit tests and off for the smoke tests, whose servers are stopped
+from outside mid-life (a leak report at that point says little); they pass with it on too, as of
+0.7.0.
 
 ## WebAssembly
 
