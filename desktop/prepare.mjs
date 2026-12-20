@@ -2,7 +2,8 @@
 //   dist/                     the shell's pages, with ui/backtrack.css and ui/fonts beside them
 //   src-tauri/binaries/       the app's command-line binary, named as Tauri wants a sidecar
 //                             (<name>-<target triple>[.exe])
-//   src-tauri/models/         the models the app ships with (weights/*.gguf)
+//   src-tauri/models/         the models the app ships with: its own from weights/
+//                             (<app>-*.gguf: surveil-*.gguf for backtrack-surveil)
 //   src-tauri/trainer/        the hub's training code (training/*.py and weights/*.gguf, so the
 //                             pipeline finds the model that judges ACE-Step takes)
 //
@@ -47,10 +48,15 @@ if (binary) {
   copyFileSync(binary, target);
   console.log('sidecar -> ' + target);
 
+  // Each app ships only its own models: backtrack-surveil gets surveil-*.gguf, backtrack-explode
+  // explode-*.gguf.
+  const app = name.replace(/^backtrack-/, '');
   const models = join(here, 'src-tauri', 'models');
   rmSync(models, { recursive: true, force: true });
   mkdirSync(models, { recursive: true });
-  for (const f of readdirSync(join(root, 'weights')).filter((f) => f.endsWith('.gguf'))) {
+  const own = readdirSync(join(root, 'weights')).filter((f) => f.startsWith(app + '-') && f.endsWith('.gguf'));
+  if (!own.length) console.log(`no ${app}-*.gguf in weights/: the app ships without a model`);
+  for (const f of own) {
     copyFileSync(join(root, 'weights', f), join(models, f));
     console.log('model -> ' + join(models, f));
   }

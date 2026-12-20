@@ -2,7 +2,8 @@
 //
 // The server goes on the app's usual port when that is free, so Song Deck finds it there too;
 // if the app is already serving there (Song Deck started it, or another window did), that server
-// is used as it is. Otherwise any free port will do.
+// is used as it is. Otherwise any free port will do. A window watches the server it shows (see
+// main.rs, `watch`) and starts its own when that one goes away.
 
 use crate::apps::{AppSpec, Install};
 use std::io::{Read, Write};
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant};
 
 pub struct Running {
     pub url: String,
+    pub port: u16,
     pub child: Option<Child>, // None when an already-running server is used
 }
 
@@ -55,16 +57,21 @@ fn url(port: u16) -> String {
     format!("http://127.0.0.1:{port}/")
 }
 
+fn reuse(port: u16) -> Running {
+    Running {
+        url: url(port),
+        port,
+        child: None,
+    }
+}
+
 pub fn start(
     spec: &AppSpec,
     install: &Install,
     extra_models: &[PathBuf],
 ) -> Result<Running, String> {
     if serving(spec, spec.port) {
-        return Ok(Running {
-            url: url(spec.port),
-            child: None,
-        });
+        return Ok(reuse(spec.port));
     }
     if !install.binary.is_file() {
         return Err(format!(
@@ -73,14 +80,56 @@ pub fn start(
             spec.name
         ));
     }
-    let port = if port_free(spec.port) {
+    // Two windows (the hub and an app, or two apps' hubs) can start at the same moment, both
+    // find the usual port free, and one of them then can't listen there. That one uses the
+    // other's server when it is ours, or tries again on any free port.
+    let mut port = if port_free(spec.port) {
         spec.port
     } else {
         any_free_port()?
     };
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match spawn(spec, install, extra_models, port) {
+            Ok(child) => {
+                return Ok(Running {
+                    url: url(port),
+                    port,
+                    child: Some(child),
+                })
+            }
+            Err(e) => {
+                if serving(spec, port) {
+                    return Ok(reuse(port));
+                }
+                if serving(spec, spec.port) {
+                    return Ok(reuse(spec.port));
+                }
+                if !e.exited || tries >= 3 || port_free(port) {
+                    return Err(e.message);
+                }
+                port = any_free_port()?;
+            }
+        }
+    }
+}
 
+struct SpawnError {
+    message: String,
+    exited: bool, // it stopped while starting (another server may have taken the port)
+}
+
+fn spawn(
+    spec: &AppSpec,
+    install: &Install,
+    extra_models: &[PathBuf],
+    port: u16,
+) -> Result<Child, SpawnError> {
+    let fail = |message: String, exited: bool| SpawnError { message, exited };
     let mut cmd = Command::new(&install.binary);
-    cmd.arg("serve")
+    cmd.args(&install.args)
+        .arg("serve")
         .arg("--port")
         .arg(port.to_string())
         .arg("--quiet")
@@ -102,7 +151,7 @@ pub fn start(
     }
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Couldn't run {}: {e}.", install.binary.display()))?;
+        .map_err(|e| fail(format!("Couldn't run {}: {e}.", install.binary.display()), false))?;
 
     // Keep the last of what it says, for the error if it stops.
     let said = Arc::new(Mutex::new(String::new()));
@@ -142,18 +191,21 @@ pub fn start(
             } else {
                 why
             };
-            return Err(format!("It stopped while starting: {why}."));
+            return Err(fail(format!("It stopped while starting: {why}."), true));
         }
         if serving(spec, port) {
-            return Ok(Running {
-                url: url(port),
-                child: Some(child),
-            });
+            return Ok(child);
         }
         if Instant::now() > deadline {
             let _ = child.kill();
-            return Err(format!("It didn't answer on port {port} within a minute."));
+            let _ = child.wait();
+            return Err(fail(format!("It didn't answer on port {port} within a minute."), false));
         }
         std::thread::sleep(Duration::from_millis(150));
     }
+}
+
+/// Whether the app's server on `port` still answers as that app.
+pub fn alive(spec: &AppSpec, port: u16) -> bool {
+    serving(spec, port)
 }

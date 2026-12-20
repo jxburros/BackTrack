@@ -14,6 +14,10 @@ pub struct AppSpec {
     pub binary: &'static str, // the command-line binary, without .exe
     pub port: u16,          // its default port; Song Deck looks for it there
     pub line: &'static str, // the one plain line on the hub tile
+    // Whether it has a desktop installer yet. The hub still runs one it finds (a development
+    // binary in $BACKTRACK_<ID>_BIN, or one installed by hand), but doesn't send anyone to
+    // download an installer that doesn't exist.
+    pub released: bool,
 }
 
 pub const APPS: [AppSpec; 2] = [
@@ -23,6 +27,7 @@ pub const APPS: [AppSpec; 2] = [
         binary: "backtrack-explode",
         port: 8827,
         line: "split into stems",
+        released: false, // packaged at Explode's S3 (ROADMAP.md)
     },
     AppSpec {
         id: "surveil",
@@ -30,6 +35,7 @@ pub const APPS: [AppSpec; 2] = [
         binary: "backtrack-surveil",
         port: 8826,
         line: "turn it into MIDI",
+        released: true,
     },
 ];
 
@@ -44,7 +50,16 @@ pub struct Install {
     pub models: Vec<PathBuf>,
     #[serde(default)]
     pub version: String,
+    /// Arguments before `serve`: an AppImage's record runs the AppImage itself with
+    /// `CLI_ARG`, which runs the binary inside it (see main.rs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
 }
+
+/// The first argument that makes the desktop program run its bundled command-line binary with
+/// the rest of the arguments, instead of opening a window. An AppImage's insides exist only while
+/// it runs, so the hub starts the AppImage with this to reach the binary in it.
+pub const CLI_ARG: &str = "--backtrack-cli";
 
 pub fn exe_name(binary: &str) -> String {
     if cfg!(windows) {
@@ -71,6 +86,14 @@ fn record_path(local_data: &Path, id: &str) -> PathBuf {
         .join(format!("{id}.json"))
 }
 
+/// Whether `path` will still be there after this program exits. An AppImage runs from a
+/// temporary mount (/tmp/.mount_*), and macOS runs a downloaded app it hasn't moved yet from a
+/// random read-only copy (App Translocation): neither is worth recording.
+pub fn lasting(path: &Path) -> bool {
+    let p = path.to_string_lossy();
+    !(p.contains("/AppTranslocation/") || p.contains("/.mount_"))
+}
+
 pub fn write_record(local_data: &Path, id: &str, install: &Install) {
     let path = record_path(local_data, id);
     if let Some(dir) = path.parent() {
@@ -95,12 +118,13 @@ pub fn find(spec: &AppSpec, local_data: &Path) -> Option<Install> {
                 binary: bin,
                 models,
                 version: String::new(),
+                args: Vec::new(),
             });
         }
     }
     if let Ok(text) = std::fs::read_to_string(record_path(local_data, spec.id)) {
         if let Ok(install) = serde_json::from_str::<Install>(&text) {
-            if install.binary.is_file() {
+            if install.binary.is_file() && lasting(&install.binary) {
                 return Some(install);
             }
         }
@@ -117,6 +141,7 @@ fn default_locations(spec: &AppSpec) -> Vec<Install> {
         binary: dir.join(&exe),
         models: vec![models],
         version: String::new(),
+        args: Vec::new(),
     };
     if cfg!(windows) {
         // The NSIS installer: per user under %LOCALAPPDATA%, per machine under Program Files.

@@ -64,6 +64,10 @@ p { margin: 0; }
 }
 [data-theme="wiretap"] .sv-roll { font: 400 20px/1 var(--bt-font-crt); }
 .sv-roll canvas { display: block; }
+/* The scroll area has the roll's size; the view (canvas and playhead) stays in sight in it. */
+.sv-roll__size { position: relative; }
+.sv-roll__view { position: sticky; top: 0; left: 0; overflow: hidden; }
+.sv-roll__head { position: absolute; top: 0; bottom: 0; left: 0; width: 2px; background: var(--bt-ink); pointer-events: none; }
 
 .sv-legend { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--bt-s3); }
 .sv-key { display: inline-block; width: 28px; height: 14px; vertical-align: -1px; margin: 0 4px 0 var(--bt-s2); }

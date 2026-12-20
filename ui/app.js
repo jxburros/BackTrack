@@ -11,6 +11,31 @@
   const MONO = ['bass', 'vocals', 'melody'];
   const pad = (n, w = 2) => String(Math.floor(n)).padStart(w, '0');
 
+  // Decorative motion (the CAM timecode running) stops when the system asks for less motion.
+  const reduceMotion = () => !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+  // A position slider's keys (the waveforms): the new time, or null for other keys.
+  function seekKey(key, t, dur) {
+    if (!(dur > 0)) return null;
+    const step = { ArrowLeft: -5, ArrowDown: -5, ArrowRight: 5, ArrowUp: 5, PageDown: -30, PageUp: 30 }[key];
+    if (step != null) return Math.max(0, Math.min(dur, t + step));
+    if (key === 'Home') return 0;
+    if (key === 'End') return dur;
+    return null;
+  }
+
+  // Starts a job's request so Cancel can stop it at any point: a POST /cancel for the job the
+  // server already knows, and the request itself aborted (the server then cancels a job whose
+  // client went away, and one still uploading never starts).
+  function startJob() {
+    const job = { id: Math.random().toString(36).slice(2, 12), abort: new AbortController() };
+    job.cancel = () => {
+      api('/cancel', { method: 'POST', body: JSON.stringify({ job_id: job.id }), headers: { 'Content-Type': 'application/json' } }).catch(() => {});
+      job.abort.abort();
+    };
+    return job;
+  }
+
   const session = {
     get(k) { try { return sessionStorage.getItem(k) || ''; } catch { return ''; } },
     set(k, v) { try { sessionStorage.setItem(k, v); } catch {} },
@@ -48,24 +73,40 @@
     return h;
   }
 
+  // opts.signal (an AbortController's) cancels the request: e.aborted is then set. A job's
+  // server cancels the job when its client goes away, so that also stops a job still uploading,
+  // which the server doesn't know by its id yet.
   async function api(path, opts = {}) {
-    let res;
+    let res, body = null;
     try {
       res = await fetch(path, Object.assign({}, opts, { headers: headers(opts.headers) }));
-    } catch {
+    } catch (err) {
       const e = new Error('the server did not answer');
       e.status = 0;
+      e.aborted = !!(opts.signal && opts.signal.aborted);
       throw e;
     }
-    let body = null;
-    try { body = await res.json(); } catch {}
+    let unreadable = false;
+    try { body = await res.json(); } catch (err) {
+      unreadable = res.ok && res.status !== 204;
+      if (opts.signal && opts.signal.aborted) throw Object.assign(new Error('cancelled'), { status: 0, aborted: true });
+    }
     if (!res.ok) {
       const e = new Error((body && body.error) || res.status + ' ' + res.statusText);
       e.status = res.status;
       throw e;
     }
+    if (unreadable) {
+      // The answer came but the browser couldn't read it, usually because it is too big to hold
+      // as one string (long tracks' stems).
+      const e = new Error('the answer was too big for this browser to read');
+      e.status = -2;
+      throw e;
+    }
     return body;
   }
+
+  const cap = (msg) => (msg ? msg[0].toUpperCase() + msg.slice(1) : '');
 
   let info = null;
   let onHealth = () => {};
@@ -115,7 +156,7 @@
 
   // ---------------------------------------------------------------- Surveil
   function mountSurveil(view) {
-    let file = null, result = null, busy = null, startedAt = 0, peaks = null, selected = -1;
+    let file = null, result = null, busy = null, job = null, startedAt = 0, peaks = null, selected = -1;
     let baseName = 'transcription', camTimer = 0, poll = 0;
     let hub = null;  // the BackTrack desktop hub holding this page in a frame, once it says so
 
@@ -182,10 +223,11 @@
       if (e.status === 0) return "COULDN'T REACH THE SERVER. Check that backtrack-surveil serve is still running, then try again.";
       if (e.status === 401) { $('auth').hidden = false; return 'KEY REJECTED. Enter the key the server was started with.'; }
       if (/unreadable|unrecognised audio|empty|no samples|sample rate|channel count/i.test(msg)) return "COULDN'T READ " + name + '. Use WAV, FLAC or MP3.';
-      if (/longer than/i.test(msg)) return "COULDN'T READ " + name + '. ' + msg[0].toUpperCase() + msg.slice(1) + '; trim it and try again.';
+      if (/longer than/i.test(msg)) return "COULDN'T READ " + name + '. ' + cap(msg) + '; trim it and try again.';
       if (e.status === 409 && /busy/i.test(msg)) return 'SERVER BUSY. ' + msg + '. Try again when the current job ends.';
-      if (e.status === 503) return 'NOT READY. ' + msg[0].toUpperCase() + msg.slice(1) + '; try again in a few seconds.';
-      return "COULDN'T TRANSCRIBE " + name + '. ' + msg[0].toUpperCase() + msg.slice(1) + '.';
+      if (e.status === 413) return name + ' IS TOO BIG for this server. Start it with a larger --max-body-mb.';
+      if (e.status === 503) return 'NOT READY. ' + cap(msg) + '; try again in a few seconds.';
+      return "COULDN'T TRANSCRIBE " + name + '.' + (msg ? ' ' + cap(msg) + '.' : '');
     }
 
     // ---- file in ----
@@ -243,10 +285,19 @@
     }
 
     const readClock = (t) => pad(t / 60) + ':' + pad(t % 60) + '.' + Math.floor((t * 10) % 10);
+    let ariaSecond = -1;
     function updateClock() {
       const p = $('player'), dur = isFinite(p.duration) ? p.duration : 0;
       $('clock').textContent = readClock(p.currentTime) + ' / ' + readClock(dur);
       $('wave-head').style.left = (dur ? (p.currentTime / dur) * 100 : 0) + '%';
+      // The slider's value follows once a second (every frame would be noise to a screen reader).
+      const sec = Math.floor(p.currentTime) + dur * 1e-9;
+      if (sec === ariaSecond) return;
+      ariaSecond = sec;
+      const w = $('wave-wrap');
+      w.setAttribute('aria-valuemax', String(Math.round(dur)));
+      w.setAttribute('aria-valuenow', String(Math.floor(p.currentTime)));
+      w.setAttribute('aria-valuetext', readClock(p.currentTime) + ' of ' + readClock(dur));
     }
 
     // ---- transcription ----
@@ -270,7 +321,10 @@
       if ($('tempo').value) context.tempo = Number($('tempo').value);
       if (Object.keys(context).length) body.context = context;
 
-      busy = Math.random().toString(36).slice(2, 12);
+      const base = baseName; // the file this job is for, whatever is picked while it runs
+      job = startJob();
+      const mine = job;
+      busy = job.id;
       startedAt = performance.now();
       $('go').disabled = true;
       $('cancel').hidden = false;
@@ -278,22 +332,28 @@
       $('rec').hidden = false;
       $('status').replaceChildren();
       setProgress(0, 'READING ' + f.name);
-      camTimer = setInterval(() => cam(performance.now() - startedAt), 40);
+      cam(0);
+      // The timecode runs at 25 fps, unless the system asks for less motion (then it shows the
+      // time when the job ends).
+      if (!reduceMotion()) camTimer = setInterval(() => cam(performance.now() - startedAt), 40);
       poll = setInterval(refreshHealth, 400);
       try {
         body.audio_base64 = await readBase64(f);
+        if (mine.abort.signal.aborted) throw Object.assign(new Error('cancelled'), { aborted: true });
         setProgress(0, 'UPLOADING ' + (f.size / 1048576).toFixed(1) + ' MB');
-        result = await api('/transcribe', { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json', 'X-Job-Id': busy } });
+        const answer = await api('/transcribe', { method: 'POST', body: JSON.stringify(body), signal: mine.abort.signal,
+                                                  headers: { 'Content-Type': 'application/json', 'X-Job-Id': mine.id } });
+        result = answer;
         result.source = body.source;
         result.pitch_bends = !!body.pitch_bends;
         result.file = f.name;
-        result.base = baseName;
+        result.base = base;
         selected = -1;
         showResult();
         const n = (result.notes || []).length;
         showDone(n + (n === 1 ? ' note' : ' notes') + ' from ' + f.name + '. Export when ready.');
       } catch (e) {
-        if (/cancelled/i.test(e.message)) {
+        if (e.aborted || /cancelled/i.test(e.message)) {
           toast('Cancelled. Nothing was written.');
         } else {
           showError(explain(e, f.name));
@@ -303,6 +363,7 @@
         clearInterval(camTimer);
         cam(performance.now() - startedAt);
         busy = null;
+        job = null;
         $('go').disabled = !file;
         $('cancel').hidden = true;
         $('progress-row').hidden = true;
@@ -346,6 +407,7 @@
       $('summary').textContent = 'NOTES ' + notes.length + '   CONF ' + (conf == null ? '-' : conf.toFixed(2)) + '   BENDS ' + (result.pitch_bends ? 'ON' : 'OFF');
       $('roll').setAttribute('aria-label', 'Piano roll: ' + notes.length + ' notes' + (conf == null ? '' : ', mean confidence ' + conf.toFixed(2)));
       $('tip').textContent = '';
+      $('roll-wrap').scrollLeft = 0;
       drawRoll();
       const wrap = $('roll-wrap');
       if (geom && notes.length) {
@@ -355,15 +417,17 @@
     }
 
     // ---- piano roll ----
-    const roll = $('roll');
+    // The roll can be far wider than a canvas may be (Chrome's limit is 32767 px, a few minutes
+    // of music), so only the part in view is drawn: #roll-size gives the scroll area the roll's
+    // full size, the canvas is the size of the view and stays in it, and scrolling redraws it.
+    // The playhead is an element moved over it, so playback redraws nothing.
+    const roll = $('roll'), rollWrap = $('roll-wrap'), rollSize = $('roll-size'), rollView = $('roll-view'), rollHead = $('roll-head');
     let geom = null;
 
-    function drawRoll() {
-      if (!result) return;
+    // The roll's layout for the result (and the sizes of the scroll area and the canvas).
+    function layoutRoll() {
       const notes = result.notes || [];
       const drums = result.source === 'drums';
-      const css = getComputedStyle(roll.parentElement);
-      const col = (n, fb) => (css.getPropertyValue(n).trim() || css.getPropertyValue(fb).trim());
       const player = $('player');
       const end = Math.max(1, ...notes.map((n) => n.end), isFinite(player.duration) ? player.duration : 0);
       const lo = Math.min(...notes.map((n) => n.pitch), 60) - 2, hi = Math.max(...notes.map((n) => n.pitch), 72) + 2;
@@ -371,41 +435,55 @@
       const rows = drums ? Math.max(1, lanes.length) : hi - lo + 1;
       const rowH = 25;
       const gutter = drums ? 110 : 56;
-      const wrapWidth = roll.parentElement.clientWidth || 600;
-      const pxPerSec = Math.max((wrapWidth - gutter) / end, 40);
+      const pxPerSec = Math.max(((rollWrap.clientWidth || 600) - gutter) / end, 40);
       const width = Math.ceil(gutter + end * pxPerSec);
       const height = rows * rowH;
+      if (rollSize.style.width !== width + 'px') rollSize.style.width = width + 'px';
+      if (rollSize.style.height !== height + 'px') rollSize.style.height = height + 'px';
+      const viewW = Math.max(1, Math.min(width, rollWrap.clientWidth || width));
+      const viewH = Math.max(1, Math.min(height, rollWrap.clientHeight || height));
+      rollView.style.width = roll.style.width = viewW + 'px';
+      rollView.style.height = roll.style.height = viewH + 'px';
       const dpr = window.devicePixelRatio || 1;
-      roll.width = width * dpr; roll.height = height * dpr;
-      roll.style.width = width + 'px'; roll.style.height = height + 'px';
+      const bw = Math.round(viewW * dpr), bh = Math.round(viewH * dpr);
+      if (roll.width !== bw) roll.width = bw;   // only when the size changes: setting it
+      if (roll.height !== bh) roll.height = bh; // reallocates (and clears) the bitmap
+      const rowOf = (p) => drums ? lanes.indexOf(p) : hi - p;
+      geom = { gutter, pxPerSec, rowH, rowOf, notes, drums, lanes, hi, rows, end, viewW, viewH, dpr };
+    }
+
+    // Draws the part of the roll in view.
+    function paintRoll() {
+      if (!geom) return;
+      const { gutter, pxPerSec, rowH, rowOf, notes, drums, lanes, hi, rows, end, viewW, viewH, dpr } = geom;
+      const sx = rollWrap.scrollLeft, sy = rollWrap.scrollTop;
+      const css = getComputedStyle(rollWrap);
+      const col = (n, fb) => (css.getPropertyValue(n).trim() || css.getPropertyValue(fb).trim());
       const g = roll.getContext('2d');
       g.setTransform(dpr, 0, 0, dpr, 0, 0);
-      g.fillStyle = col('--bt-roll-bg', '--bt-surface-2'); g.fillRect(0, 0, width, height);
-      const rowOf = (p) => drums ? lanes.indexOf(p) : hi - p;
+      const bg = col('--bt-roll-bg', '--bt-surface-2');
+      g.fillStyle = bg; g.fillRect(0, 0, viewW, viewH);
       const grid = col('--bt-grid', '--bt-track'), strong = col('--bt-grid-strong', '--bt-ink-muted');
+      const xOf = (t) => gutter + t * pxPerSec - sx; // in the view; the gutter stays put on the left
+      const t0 = Math.max(0, sx / pxPerSec), t1 = Math.min(end, (sx + viewW - gutter) / pxPerSec);
+      const r0 = Math.max(0, Math.floor(sy / rowH)), r1 = Math.min(rows - 1, Math.floor((sy + viewH) / rowH));
 
       // Beat lines from the tempo, stronger every 4 beats; seconds when the tempo is unknown.
       const beat = result.tempo ? 60 / result.tempo : 1;
-      for (let i = 0, t = 0; t <= end; i++, t = i * beat) {
+      for (let i = Math.max(0, Math.floor(t0 / beat)), t = i * beat; t <= t1 + beat && t <= end; i++, t = i * beat) {
         g.fillStyle = i % 4 === 0 ? strong : grid;
-        g.fillRect(Math.round(gutter + t * pxPerSec), 0, i % 4 === 0 ? 2 : 1, height);
+        g.fillRect(Math.round(xOf(t)), 0, i % 4 === 0 ? 2 : 1, viewH);
       }
-      g.font = css.font;
-      g.textBaseline = 'middle';
-      for (let r = 0; r < rows; r++) {
-        const p = drums ? lanes[r] : hi - r;
-        g.fillStyle = grid;
-        g.fillRect(0, r * rowH + rowH - 1, width, 1);
-        g.fillStyle = col('--bt-ink-muted', '--bt-ink');
-        g.fillText(drums ? (DRUMS[p] || String(p)) : noteName(p), 6, r * rowH + rowH / 2 + 1);
-      }
-      g.fillStyle = strong;
-      g.fillRect(gutter - 2, 0, 2, height);
+      g.fillStyle = grid;
+      for (let r = r0; r <= r1; r++) g.fillRect(0, r * rowH + rowH - 1 - sy, viewW, 1);
 
       const ink = col('--bt-ink', '--bt-ink'), dim = col('--bt-note-dim', '--bt-track');
       notes.forEach((n, i) => {
-        const x = Math.round(gutter + n.start * pxPerSec), w = Math.max(4, Math.round((n.end - n.start) * pxPerSec));
-        const y = rowOf(n.pitch) * rowH + 3, h = rowH - 6;
+        if (n.end < t0 - 0.1 || n.start > t1 + 0.1) return;
+        const row = rowOf(n.pitch);
+        if (row < r0 - 1 || row > r1 + 1) return;
+        const x = Math.round(xOf(n.start)), w = Math.max(4, Math.round((n.end - n.start) * pxPerSec));
+        const y = row * rowH + 3 - sy, h = rowH - 6;
         if ((n.confidence ?? 1) >= 0.7) {
           g.fillStyle = ink; g.fillRect(x, y, w, h);
         } else {
@@ -417,30 +495,72 @@
           g.strokeRect(x - 3.5, y - 3.5, w + 7, h + 7);
         }
       });
-      if (!player.paused || player.currentTime > 0) {
-        g.fillStyle = ink;
-        g.fillRect(Math.round(gutter + player.currentTime * pxPerSec), 0, 2, height);
+
+      // The note names, over what scrolled under them.
+      g.fillStyle = bg; g.fillRect(0, 0, gutter, viewH);
+      g.font = css.font;
+      g.textBaseline = 'middle';
+      for (let r = r0; r <= r1; r++) {
+        const p = drums ? lanes[r] : hi - r;
+        g.fillStyle = grid;
+        g.fillRect(0, r * rowH + rowH - 1 - sy, gutter, 1);
+        g.fillStyle = col('--bt-ink-muted', '--bt-ink');
+        g.fillText(drums ? (DRUMS[p] || String(p)) : noteName(p), 6, r * rowH + rowH / 2 + 1 - sy);
       }
-      geom = { gutter, pxPerSec, rowH, rowOf, notes, drums };
+      g.fillStyle = strong;
+      g.fillRect(gutter - 2, 0, 2, viewH);
+      moveHead(false);
     }
+
+    // The playhead over the roll; while playing, the roll turns the page when it reaches the edge.
+    function moveHead(follow) {
+      if (!geom) return;
+      const player = $('player');
+      const on = !player.paused || player.currentTime > 0;
+      let x = geom.gutter + player.currentTime * geom.pxPerSec - rollWrap.scrollLeft;
+      if (on && follow && !player.paused && (x > geom.viewW - 24 || x < geom.gutter)) {
+        rollWrap.scrollLeft = Math.max(0, geom.gutter + player.currentTime * geom.pxPerSec - geom.gutter - 24);
+        x = geom.gutter + player.currentTime * geom.pxPerSec - rollWrap.scrollLeft;
+      }
+      const show = on && x >= geom.gutter && x <= geom.viewW - 2;
+      rollHead.hidden = !show;
+      if (show) rollHead.style.transform = 'translateX(' + Math.round(x) + 'px)';
+    }
+
+    function drawRoll() {
+      if (!result) return;
+      layoutRoll();
+      paintRoll();
+    }
+
+    let painting = 0;
+    rollWrap.addEventListener('scroll', () => {
+      if (!painting) painting = requestAnimationFrame(() => { painting = 0; paintRoll(); });
+    });
 
     function describe(n) {
       const name = geom.drums ? (DRUMS[n.pitch] || n.pitch) : noteName(n.pitch);
       return name + '  ' + n.start.toFixed(2) + '-' + n.end.toFixed(2) + ' S  VEL ' + n.velocity + '  CONF ' + (n.confidence ?? 0).toFixed(2);
     }
 
+    // A point on the canvas as (time, row) of the roll.
+    function rollAt(e) {
+      const rect = roll.getBoundingClientRect();
+      return {
+        t: (e.clientX - rect.left - geom.gutter + rollWrap.scrollLeft) / geom.pxPerSec,
+        row: Math.floor((e.clientY - rect.top + rollWrap.scrollTop) / geom.rowH),
+        inGutter: e.clientX - rect.left < geom.gutter,
+      };
+    }
     roll.addEventListener('mousemove', (e) => {
       if (!geom) return;
-      const rect = roll.getBoundingClientRect();
-      const t = (e.clientX - rect.left - geom.gutter) / geom.pxPerSec;
-      const row = Math.floor((e.clientY - rect.top) / geom.rowH);
-      const n = geom.notes.find((n) => geom.rowOf(n.pitch) === row && t >= n.start && t <= Math.max(n.end, n.start + 0.05));
+      const { t, row, inGutter } = rollAt(e);
+      const n = inGutter ? null : geom.notes.find((n) => geom.rowOf(n.pitch) === row && t >= n.start && t <= Math.max(n.end, n.start + 0.05));
       $('tip').textContent = n ? describe(n) : (selected >= 0 ? describe(geom.notes[selected]) : '');
     });
     roll.addEventListener('click', (e) => {
       if (!geom || !file) return;
-      const rect = roll.getBoundingClientRect();
-      $('player').currentTime = Math.max(0, (e.clientX - rect.left - geom.gutter) / geom.pxPerSec);
+      $('player').currentTime = Math.max(0, rollAt(e).t);
     });
     // Keyboard: arrows step through the notes in time order and show each one's numbers.
     roll.addEventListener('keydown', (e) => {
@@ -454,28 +574,35 @@
       else return;
       e.preventDefault();
       selected = order[k];
-      drawRoll();
       const n = geom.notes[selected];
       $('tip').textContent = describe(n);
-      const wrap = $('roll-wrap');
       const x = geom.gutter + n.start * geom.pxPerSec, y = geom.rowOf(n.pitch) * geom.rowH;
-      if (x < wrap.scrollLeft + geom.gutter || x > wrap.scrollLeft + wrap.clientWidth - 40) wrap.scrollLeft = x - wrap.clientWidth / 3;
-      if (y < wrap.scrollTop || y > wrap.scrollTop + wrap.clientHeight - geom.rowH) wrap.scrollTop = y - wrap.clientHeight / 2;
+      if (x < rollWrap.scrollLeft + geom.gutter || x > rollWrap.scrollLeft + geom.viewW - 40) rollWrap.scrollLeft = x - geom.viewW / 3;
+      if (y < rollWrap.scrollTop || y > rollWrap.scrollTop + geom.viewH - geom.rowH) rollWrap.scrollTop = y - geom.viewH / 2;
+      paintRoll();
     });
 
     // ---- playback ----
     const player = $('player');
     let raf = 0;
-    const tick = () => { updateClock(); drawRoll(); raf = player.paused ? 0 : requestAnimationFrame(tick); };
+    const tick = () => { updateClock(); moveHead(true); raf = player.paused ? 0 : requestAnimationFrame(tick); };
     player.addEventListener('play', () => { $('play').textContent = '[ Pause ]'; if (!raf) raf = requestAnimationFrame(tick); });
     player.addEventListener('pause', () => { $('play').textContent = '[ Play ]'; updateClock(); });
     player.addEventListener('ended', () => { $('play').textContent = '[ Play ]'; });
-    player.addEventListener('seeked', () => { updateClock(); drawRoll(); });
+    player.addEventListener('seeked', () => { updateClock(); moveHead(true); });
     player.addEventListener('loadedmetadata', () => { updateClock(); drawRoll(); });
     $('play').addEventListener('click', () => { if (player.paused) player.play().catch(() => {}); else player.pause(); });
     $('wave-wrap').addEventListener('click', (e) => {
       const rect = e.currentTarget.getBoundingClientRect();
       if (isFinite(player.duration)) player.currentTime = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) * player.duration;
+    });
+    // The waveform is also the keyboard's position slider: arrows, Page Up/Down, Home, End.
+    $('wave-wrap').addEventListener('keydown', (e) => {
+      const t = seekKey(e.key, player.currentTime, isFinite(player.duration) ? player.duration : 0);
+      if (t == null) return;
+      e.preventDefault();
+      player.currentTime = t;
+      updateClock();
     });
 
     // ---- downloads ----
@@ -505,14 +632,13 @@
 
     // ---- wiring ----
     const drop = $('drop');
-    $('file').addEventListener('change', () => pickFile($('file').files[0]));
+    // Emptied once read, so picking the same file again still counts as a pick.
+    $('file').addEventListener('change', () => { pickFile($('file').files[0]); $('file').value = ''; });
     drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.dataset.over = 'true'; });
     drop.addEventListener('dragleave', () => { delete drop.dataset.over; });
     drop.addEventListener('drop', (e) => { e.preventDefault(); delete drop.dataset.over; pickFile(e.dataTransfer.files[0]); });
     $('go').addEventListener('click', transcribe);
-    $('cancel').addEventListener('click', () => {
-      if (busy) api('/cancel', { method: 'POST', body: JSON.stringify({ job_id: busy }), headers: { 'Content-Type': 'application/json' } }).catch(() => {});
-    });
+    $('cancel').addEventListener('click', () => { if (job) job.cancel(); });
     let resizeTimer = 0;
     const redraw = () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { drawWave(); drawRoll(); }, 60); };
     window.addEventListener('resize', redraw);
@@ -535,7 +661,7 @@
   function mountExplode(view) {
     // Stems in the design's order (AGENT-SPEC 5.5); anything else after them.
     const ORDER = ['vocals', 'drums', 'bass', 'guitar', 'piano', 'other', 'instrumental'];
-    let file = null, busy = null, result = null, hub = null, poll = 0, startedAt = 0;
+    let file = null, busy = null, job = null, result = null, hub = null, poll = 0, startedAt = 0;
     let ctx = null, buffers = {}, gains = {}, sources = [], playing = false, playFrom = 0, playStart = 0, raf = 0;
     const muted = new Set(), soloed = new Set();
     let baseName = 'song';
@@ -614,30 +740,104 @@
     }
     function explain(e, name) {
       const msg = (e.message || '').replace(/\.$/, '');
-      const cap = msg ? msg[0].toUpperCase() + msg.slice(1) : '';
       if (e.status === 0) return "COULDN'T REACH THE SERVER. Check that backtrack-explode serve is still running, then try again.";
       if (e.status === 401) { $('auth').hidden = false; return 'KEY REJECTED. Enter the key the server was started with.'; }
       if (/unreadable|unrecognised audio|empty|no samples|sample rate|channel count/i.test(msg)) return "COULDN'T READ " + name + '. Use WAV, FLAC or MP3.';
-      if (/longer than/i.test(msg)) return "COULDN'T READ " + name + '. ' + cap + '; trim it and try again.';
+      if (/longer than/i.test(msg)) return "COULDN'T READ " + name + '. ' + cap(msg) + '; trim it and try again.';
       if (e.status === 409 && /busy/i.test(msg)) return 'SERVER BUSY. ' + msg + '. Try again when the current job ends.';
       if (e.status === 413) return name + ' IS TOO BIG for this server. Start it with a larger --max-body-mb.';
-      if (e.status === 503) return 'NOT READY. ' + cap + '; try again in a few seconds.';
-      return "COULDN'T SEPARATE " + name + '. ' + cap + '.';
+      if (e.status === -2) return "COULDN'T SHOW THE STEMS OF " + name + '. ' + cap(msg) + ': separate fewer stems, or a shorter part of the track (or use backtrack-explode on the command line).';
+      if (e.status === 503) return 'NOT READY. ' + cap(msg) + '; try again in a few seconds.';
+      return "COULDN'T SEPARATE " + name + '.' + (msg ? ' ' + cap(msg) + '.' : '');
     }
 
     const clock = (t) => pad(t / 60) + ':' + pad(t % 60) + '.' + Math.floor((t * 10) % 10);
 
+    // A new track replaces the stems on show (they were another track's), unless a job is
+    // running: then the header and stems stay with that job, and the new track waits for DETONATE.
     function pickFile(f) {
       if (!f) return;
       if (!/\.(wav|flac|mp3)$/i.test(f.name)) return showError("COULDN'T READ " + f.name + '. Use WAV, FLAC or MP3.');
       file = f;
       baseName = f.name.replace(/\.[^.]+$/, '') || 'song';
       $('drop-text').textContent = f.name + ' / ' + (f.size / 1048576).toFixed(1) + ' MB — click to pick another';
+      $('go').disabled = !!busy;
+      if (busy) return;
+      clearStems();
       $('ex-file-line').textContent = f.name;
       $('ex-file-sub').textContent = 'stems sum back to the mix.';
       $('status').replaceChildren();
-      $('go').disabled = !!busy;
     }
+
+    function clearStems() {
+      stop();
+      playFrom = 0;
+      result = null;
+      buffers = {};
+      gains = {};
+      muted.clear(); soloed.clear();
+      $('stems').replaceChildren();
+      $('stems').hidden = true;
+      $('transport').hidden = true;
+      updateClock();
+    }
+
+    // ---- how long a track is, before it is sent ----
+    // Every stem comes back as base64 WAV inside one JSON answer, which the browser must hold as
+    // one string: a long track with several stems doesn't fit (Chrome stops near 2^29 characters).
+    const SAFE_CHARS = 400e6;
+    function maxSeconds(stems) {
+      const rate = (info && info.sample_rate) || 44100;
+      const perSecond = Math.max(1, stems) * rate * 2 /* channels */ * 2 /* pcm16 */ * 4 / 3;
+      let max = SAFE_CHARS / perSecond;
+      const hint = info && info.max_response_seconds_hint;
+      if (typeof hint === 'number' && hint > 0) max = Math.min(max, hint);
+      return max;
+    }
+
+    // Seconds of audio in f, or null when it can't tell: the WAV or FLAC header when there is
+    // one, else what the browser's audio element reads (MP3).
+    async function audioSeconds(f) {
+      try {
+        const b = new Uint8Array(await f.slice(0, 1 << 16).arrayBuffer());
+        const tag = (o) => String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3]);
+        const u16 = (o) => b[o] | (b[o + 1] << 8), u32 = (o) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
+        if (b.length >= 12 && tag(0) === 'RIFF' && tag(8) === 'WAVE') {
+          let byteRate = 0;
+          for (let o = 12; o + 8 <= b.length;) {
+            const id = tag(o), size = u32(o + 4);
+            if (id === 'fmt ' && o + 16 <= b.length) byteRate = u32(o + 16);
+            if (id === 'data' && byteRate) {
+              const bytes = Math.min(size === 0 || size === 0xffffffff ? Infinity : size, f.size - o - 8);
+              return bytes / byteRate;
+            }
+            o += 8 + size + (size & 1);
+          }
+        }
+        if (b.length >= 26 && tag(0) === 'fLaC' && (b[4] & 0x7f) === 0) {
+          const rate = (b[18] << 12) | (b[19] << 4) | (b[20] >> 4);
+          const total = (b[21] & 0x0f) * 2 ** 32 + (((b[22] << 24) | (b[23] << 16) | (b[24] << 8) | b[25]) >>> 0);
+          if (rate && total) return total / rate;
+        }
+      } catch { /* not readable here: ask the audio element */ }
+      return new Promise((resolve) => {
+        const a = new Audio(), url = URL.createObjectURL(f);
+        let done = false;
+        const end = (v) => {
+          if (done) return;
+          done = true;
+          URL.revokeObjectURL(url);
+          a.removeAttribute('src');
+          resolve(v);
+        };
+        a.preload = 'metadata';
+        a.onloadedmetadata = () => end(isFinite(a.duration) ? a.duration : null);
+        a.onerror = () => end(null);
+        setTimeout(() => end(null), 5000);
+        a.src = url;
+      });
+    }
+    const minutes = (t) => Math.floor(t / 60) + ':' + pad(t % 60);
 
     function readBase64(f) {
       return new Promise((resolve, reject) => {
@@ -656,21 +856,44 @@
         return showError("PICK ONE OF OTHER AND INSTRUMENTAL. Either one holds everything the other stems don't.");
       const body = { stems, augment: $('augment').checked };
       if ($('model').value) body.model = $('model').value;
-      stop();
-      busy = Math.random().toString(36).slice(2, 12);
-      startedAt = performance.now();
+      const base = baseName; // the file this job is for, whatever is picked while it runs
+      job = startJob();
+      const mine = job;
+      busy = job.id;
       $('go').disabled = true;
       $('cancel').hidden = false;
-      $('progress-row').hidden = false;
       $('status').replaceChildren();
+      // Too long for the answer to fit in the browser: say so now, not after the work.
+      const count = stems.length || ((modelInfo() || {}).stems || []).length || 2;
+      const seconds = await audioSeconds(f);
+      const max = maxSeconds(count);
+      if (seconds != null && seconds > max) {
+        busy = null; job = null;
+        $('go').disabled = !file;
+        $('cancel').hidden = true;
+        return showError(f.name + ' IS TOO LONG FOR THIS PAGE: ' + minutes(seconds) + ', and ' + count + ' stems of more than ' +
+                         minutes(max) + " don't fit in what the browser can hold. Tick fewer stems, trim the track, or use backtrack-explode on the command line.");
+      }
+      if (mine.abort.signal.aborted) {
+        busy = null; job = null;
+        $('go').disabled = !file;
+        $('cancel').hidden = true;
+        return toast('Cancelled. Nothing was written.');
+      }
+      stop();
+      startedAt = performance.now();
+      $('progress-row').hidden = false;
       setProgress(0, 'READING ' + f.name);
       poll = setInterval(refreshHealth, 400);
       try {
         body.audio_base64 = await readBase64(f);
+        if (mine.abort.signal.aborted) throw Object.assign(new Error('cancelled'), { aborted: true });
         setProgress(0, 'UPLOADING ' + (f.size / 1048576).toFixed(1) + ' MB');
-        const r = await api('/separate', { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json', 'X-Job-Id': busy } });
+        const r = await api('/separate', { method: 'POST', body: JSON.stringify(body), signal: mine.abort.signal,
+                                           headers: { 'Content-Type': 'application/json', 'X-Job-Id': mine.id } });
+        if (!r || typeof r.stems !== 'object') throw Object.assign(new Error('the answer had no stems'), { status: -1 });
         setProgress(1, 'DECODING STEMS');
-        await showStems(r);
+        await showStems(r, base);
         const names = Object.keys(r.stems || {});
         const len = r.seconds || 0;
         $('ex-file-line').textContent = f.name + ' / ' + Math.floor(len / 60) + ':' + pad(len % 60) + ' / 44.1k stereo';
@@ -678,11 +901,12 @@
         showDone(names.length + ' stems from ' + f.name + ' in ' + ((performance.now() - startedAt) / 1000).toFixed(1) + ' s' +
                  (r.passes > 1 ? ', ' + r.passes + ' passes averaged' : '') + '. Play them, mute or solo, and save.');
       } catch (e) {
-        if (/cancelled/i.test(e.message)) toast('Cancelled. Nothing was written.');
+        if (e.aborted || /cancelled/i.test(e.message)) toast('Cancelled. Nothing was written.');
         else showError(explain(e, f.name));
       } finally {
         clearInterval(poll);
         busy = null;
+        job = null;
         $('go').disabled = !file;
         $('cancel').hidden = true;
         $('progress-row').hidden = true;
@@ -695,8 +919,8 @@
       return out;
     }
 
-    async function showStems(r) {
-      result = { names: Object.keys(r.stems || {}).sort((a, b) => (ORDER.indexOf(a) + 1 || 99) - (ORDER.indexOf(b) + 1 || 99)), wav: {} };
+    async function showStems(r, base) {
+      result = { names: Object.keys(r.stems || {}).sort((a, b) => (ORDER.indexOf(a) + 1 || 99) - (ORDER.indexOf(b) + 1 || 99)), wav: {}, base };
       for (const n of result.names) result.wav[n] = bytesOf(r.stems[n]);
       muted.clear(); soloed.clear();
       buffers = {};
@@ -720,6 +944,17 @@
         wave.addEventListener('click', (e) => {
           const rect = wave.getBoundingClientRect();
           seek(Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) * duration());
+        });
+        // The keyboard's way to jump: each waveform is a position slider (arrows, Page Up/Down, Home, End).
+        wave.tabIndex = 0;
+        wave.setAttribute('role', 'slider');
+        wave.setAttribute('aria-label', 'Position, ' + n);
+        wave.setAttribute('aria-valuemin', '0');
+        wave.addEventListener('keydown', (e) => {
+          const t = seekKey(e.key, position(), duration());
+          if (t == null) return;
+          e.preventDefault();
+          seek(t);
         });
         const actions = document.createElement('div');
         actions.className = 'ex-stem-actions';
@@ -831,8 +1066,18 @@
       updateClock();
       if (was) play();
     }
+    let ariaSecond = -1;
     function updateClock() {
-      $('clock').textContent = clock(position()) + ' / ' + clock(duration());
+      const t = position(), d = duration();
+      $('clock').textContent = clock(t) + ' / ' + clock(d);
+      // The sliders' values follow once a second (every frame would be noise to a screen reader).
+      if (Math.floor(t) === ariaSecond) return;
+      ariaSecond = Math.floor(t);
+      for (const c of $('stems').querySelectorAll('canvas[role="slider"]')) {
+        c.setAttribute('aria-valuemax', String(Math.round(d)));
+        c.setAttribute('aria-valuenow', String(Math.floor(t)));
+        c.setAttribute('aria-valuetext', clock(t) + ' of ' + clock(d));
+      }
     }
 
     // ---- saving ----
@@ -846,27 +1091,27 @@
     }
     function saveStem(n) {
       if (!result || !result.wav[n]) return;
-      const name = baseName + '.' + n + '.wav';
+      const name = result.base + '.' + n + '.wav';
       download(name, result.wav[n], 'audio/wav');
       toast('Saved ' + name + '.');
     }
 
     // ---- wiring ----
     const drop = $('drop');
-    $('file').addEventListener('change', () => pickFile($('file').files[0]));
+    // Emptied once read, so picking the same file again still counts as a pick.
+    $('file').addEventListener('change', () => { pickFile($('file').files[0]); $('file').value = ''; });
     drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.dataset.over = 'true'; });
     drop.addEventListener('dragleave', () => { delete drop.dataset.over; });
     drop.addEventListener('drop', (e) => { e.preventDefault(); delete drop.dataset.over; pickFile(e.dataTransfer.files[0]); });
     $('model').addEventListener('change', syncModel);
     $('go').addEventListener('click', detonate);
-    $('cancel').addEventListener('click', () => {
-      if (busy) api('/cancel', { method: 'POST', body: JSON.stringify({ job_id: busy }), headers: { 'Content-Type': 'application/json' } }).catch(() => {});
-    });
+    $('cancel').addEventListener('click', () => { if (job) job.cancel(); });
     $('play').addEventListener('click', () => (playing ? stop() : play()));
     $('save-all').addEventListener('click', () => {
       if (!result) return;
-      result.names.forEach((n, i) => setTimeout(() => download(baseName + '.' + n + '.wav', result.wav[n], 'audio/wav'), i * 300));
-      toast('Saved ' + result.names.length + ' stems.');
+      const { names, wav, base } = result;
+      names.forEach((n, i) => setTimeout(() => download(base + '.' + n + '.wav', wav[n], 'audio/wav'), i * 300));
+      toast('Saved ' + names.length + ' stems.');
     });
     let resizeTimer = 0;
     const redraw = () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(drawWaves, 60); };
@@ -883,6 +1128,18 @@
       window.parent.postMessage({ type: 'backtrack-ready', app }, '*');
     }
   }
+
+  // ---- the whole page ----
+  // A file dropped outside the drop zone must not replace the page with the file.
+  document.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    if (e.dataTransfer && !(e.target instanceof Element && e.target.closest('.bt-dropzone'))) e.dataTransfer.dropEffect = 'none';
+  });
+  document.addEventListener('drop', (e) => e.preventDefault());
+  // The drop zone's file input (visually hidden, the zone's keyboard stop) opens on Enter as on Space.
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.target instanceof HTMLInputElement && e.target.type === 'file') { e.preventDefault(); e.target.click(); }
+  });
 
   // ---- start ----
   mount();

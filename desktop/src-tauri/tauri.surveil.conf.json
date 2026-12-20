@@ -2,6 +2,9 @@
   "productName": "BackTrack Surveil",
   "mainBinaryName": "backtrack-surveil-desktop",
   "identifier": "com.jxburros.backtrack.surveil",
+  "app": {
+    "security": { "capabilities": ["app"] }
+  },
   "bundle": {
     "shortDescription": "BackTrack Surveil: audio in, MIDI out. Runs on your machine.",
     "externalBin": ["binaries/backtrack-surveil"],

@@ -1,8 +1,14 @@
 """Run the automatable checks from AGENT-SPEC.md section 10 against a page in each theme.
 
-    python design/check_ui.py [URL]      # default: design/preview.html
+    python design/check_ui.py [URL ...]   # default: design/preview.html
 
-Needs Playwright with Chromium. The page must switch theme from ?theme= (as preview.html does).
+Give the served page once per app to check each app's view, e.g. Surveil's and Explode's:
+
+    python design/check_ui.py http://127.0.0.1:8826/ http://127.0.0.1:8827/
+
+Needs Playwright with Chromium. The page must switch theme from ?theme= (as preview.html and
+the served page do). Every theme is asked for by name, xerox-riot too: a served page without
+?theme= opens in its app's own theme, not xerox-riot.
 """
 import json
 import os
@@ -11,7 +17,7 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-base = sys.argv[1] if len(sys.argv) > 1 else (Path(__file__).resolve().parent / "preview.html").as_uri()
+bases = sys.argv[1:] or [(Path(__file__).resolve().parent / "preview.html").as_uri()]
 chromium = os.environ.get("CHROMIUM") or (
     "/opt/pw-browsers/chromium" if Path("/opt/pw-browsers/chromium").exists() else None)
 failed = False
@@ -26,13 +32,18 @@ JS='''() => {
  return out;}'''
 with sync_playwright() as p:
     b = p.chromium.launch(executable_path=chromium)
-    for t in ["","blast-zone","wiretap"]:
-        for w in [1280,390]:
-            pg=b.new_page(viewport={"width":w,"height":900})
-            pg.goto(base + (("&" if "?" in base else "?") + f"theme={t}" if t else "")); pg.wait_for_timeout(1500)
-            r = pg.evaluate(JS)
-            bad = r["shouts"] != 1 or r["tiltedControls"] or r["rounded"] or r["blurShadows"] or r["hscroll"]
-            failed = failed or bool(bad)
-            print("FAIL" if bad else "ok  ", t or "xerox-riot", w, json.dumps(r))
+    for base in bases:
+        for t in ["xerox-riot", "blast-zone", "wiretap"]:
+            for w in [1280, 390]:
+                pg = b.new_page(viewport={"width": w, "height": 900})
+                pg.goto(base + ("&" if "?" in base else "?") + f"theme={t}"); pg.wait_for_timeout(1500)
+                r = pg.evaluate(JS)
+                r["theme"] = pg.evaluate("document.documentElement.dataset.theme")
+                r["app"] = pg.evaluate("document.documentElement.dataset.app || ''")
+                bad = (r["shouts"] != 1 or r["tiltedControls"] or r["rounded"] or r["blurShadows"] or r["hscroll"]
+                       or r["theme"] != t)
+                failed = failed or bool(bad)
+                print("FAIL" if bad else "ok  ", r["app"] or base, t, w, json.dumps(r))
+                pg.close()
     b.close()
 sys.exit(1 if failed else 0)
