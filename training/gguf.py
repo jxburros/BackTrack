@@ -47,6 +47,29 @@ class F32(Typed):
     gguf_type = T_F32
 
 
+class Array(list):
+    """A metadata array with an explicit element type: what read(typed=True) returns, so an
+    empty array keeps its type through a rewrite (write() has nothing to infer it from)."""
+
+    def __init__(self, items=(), elem_type: int = T_STR):
+        super().__init__(items)
+        self.elem_type = elem_type
+
+
+def _int_type(lo: int, hi: int) -> int:
+    """The GGUF integer type for values in [lo, hi]: U32 (I32 with a negative), 64 bits when needed."""
+    if lo >= 0:
+        if hi <= 0xFFFFFFFF:
+            return T_U32
+        if hi <= 0xFFFFFFFFFFFFFFFF:
+            return T_U64
+    elif lo >= -0x80000000 and hi <= 0x7FFFFFFF:
+        return T_I32
+    elif lo >= -0x8000000000000000 and hi <= 0x7FFFFFFFFFFFFFFF:
+        return T_I64
+    raise ValueError(f"integer out of the GGUF range: {lo if lo < -0x8000000000000000 else hi}")
+
+
 def _type_of(v) -> int:
     if isinstance(v, Typed):
         return v.gguf_type
@@ -55,12 +78,35 @@ def _type_of(v) -> int:
     if isinstance(v, str):
         return T_STR
     if isinstance(v, int):
-        return T_U32 if v >= 0 else T_I32
+        return _int_type(v, v)
     if isinstance(v, float):
         return T_F32
     if isinstance(v, (list, tuple)):
         return T_ARR
     raise TypeError(f"no GGUF type for {v!r}")
+
+
+def _elem_type(v) -> int:
+    """One element type for a whole array, from all its elements (not just the first): any
+    float makes F32, a negative integer I32, else U32 (the C++ reader takes any numeric type);
+    explicit types (Typed, Array) must agree."""
+    if isinstance(v, Array):
+        return v.elem_type
+    if not v:
+        raise ValueError("an empty array has no element type (give gguf.Array([], gguf.T_...) to write one)")
+    typed = {e.gguf_type for e in v if isinstance(e, Typed)}
+    if typed:
+        if len(typed) > 1 or len(typed) == 1 and not all(isinstance(e, Typed) for e in v):
+            raise TypeError(f"an array mixes GGUF types: {v!r}")
+        return typed.pop()
+    kinds = {_type_of(e) for e in v}
+    if len(kinds) == 1 and kinds <= {T_BOOL, T_STR, T_ARR, T_F32}:
+        return kinds.pop()
+    if any(isinstance(e, (bool, str, list, tuple)) for e in v):
+        raise TypeError(f"an array mixes element kinds: {v!r}")
+    if any(isinstance(e, float) for e in v):
+        return T_F32
+    return _int_type(min(v), max(v))
 
 
 def _raw(v):
@@ -76,12 +122,12 @@ def _put_val(out: bytearray, t: int, v):
     if t == T_STR:
         _put_str(out, _raw(v))
     elif t == T_ARR:
-        if not v:
-            raise ValueError("empty GGUF arrays have no element type")
-        et = _type_of(v[0])
+        et = _elem_type(v)
         out += struct.pack("<IQ", et, len(v))
         for e in v:
             _put_val(out, et, e)
+    elif t == T_F32 or t == T_F64:
+        out += struct.pack(_FMT[t], float(_raw(v)))
     else:
         out += struct.pack(_FMT[t], _raw(v))
 
@@ -94,9 +140,12 @@ def write(path, meta: dict, tensors: dict):
     out += struct.pack("<IQQ", 3, len(tensors), len(meta))
     for k, v in meta.items():
         _put_str(out, k)
-        t = _type_of(v)
-        out += struct.pack("<I", t)
-        _put_val(out, t, v)
+        try:
+            t = _type_of(v)
+            out += struct.pack("<I", t)
+            _put_val(out, t, v)
+        except (TypeError, ValueError, struct.error) as e:
+            raise ValueError(f"GGUF metadata {k}: {e}") from None
     blobs, offset = [], 0
     for name, arr in tensors.items():
         a = np.ascontiguousarray(arr, dtype="<f4")
@@ -135,7 +184,8 @@ class _Reader:
             return self.string()
         if t == T_ARR:
             et, n = self.take("<IQ")
-            return [self.value(et, typed) for _ in range(n)]
+            items = [self.value(et, typed) for _ in range(n)]
+            return Array(items, et) if typed else items
         v = self.take(_FMT[t])
         return Typed(v, t) if typed and t != T_BOOL else v
 
