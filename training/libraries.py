@@ -35,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import urllib.error
 import urllib.request
 import wave
 import zipfile
@@ -48,7 +49,9 @@ MAGENTA = "https://storage.googleapis.com/magentadata/datasets/"
 # verdict: "train" (training and commercial release of the weights allowed, keep the attribution),
 # "train-sa" (share-alike: whether it reaches the weights is unsettled, kept out by default),
 # "eval" (non-commercial or research only: internal evaluation at most), "no" (not usable).
-# source: {"zenodo": record, "files": [glob, ...]} or {"urls": [...]}; importer: how `import` reads it.
+# source: {"zenodo": record, "files": [glob, ...]} or {"urls": [url or {"url", "size", "md5"}, ...]} (Zenodo
+# gives each file's size and MD5; give them for plain URLs too where the host publishes them);
+# importer: how `import` reads it.
 CATALOG: list[dict] = [
     # ---- drums ----
     {"id": "egmd", "name": "E-GMD (Expanded Groove MIDI Dataset)", "use": ["drums"], "hours": 444, "gb": 90,
@@ -57,14 +60,17 @@ CATALOG: list[dict] = [
      "licence_quote": "The dataset is made available by Google LLC under a Creative Commons Attribution 4.0 International (CC BY 4.0) License.",
      "licence_url": "https://magenta.tensorflow.org/datasets/e-gmd",
      "attribution": "E-GMD v1.0.0 (Magenta; Callender, Hawthorne and Engel 2020), CC BY 4.0",
-     "source": {"urls": [MAGENTA + "e-gmd/v1.0.0/e-gmd-v1.0.0.zip"]}, "importer": "magenta-drums"},
+     # Size and MD5 as Google Cloud Storage reports them (Content-Length, x-goog-hash), checked 2026-12-20.
+     "source": {"urls": [{"url": MAGENTA + "e-gmd/v1.0.0/e-gmd-v1.0.0.zip", "size": 96422999145,
+                          "md5": "510af23329b0472a8349d1aaf8fb98dd"}]}, "importer": "magenta-drums"},
     {"id": "groove", "name": "Groove MIDI Dataset (GMD)", "use": ["drums"], "hours": 13.6, "gb": 4.8,
      "what": "10 drummers on a Roland TD-11, MIDI with audio from the kit",
      "licence": "CC BY 4.0", "verdict": "train",
      "licence_quote": "The dataset is made available by Google LLC under a Creative Commons Attribution 4.0 International (CC BY 4.0) License.",
      "licence_url": "https://magenta.tensorflow.org/datasets/groove",
      "attribution": "Groove MIDI Dataset v1.0.0 (Magenta; Gillick, Roberts, Engel, Eck and Bamman 2019), CC BY 4.0",
-     "source": {"urls": [MAGENTA + "groove/groove-v1.0.0.zip"]}, "importer": "magenta-drums"},
+     "source": {"urls": [{"url": MAGENTA + "groove/groove-v1.0.0.zip", "size": 5111599714,
+                          "md5": "99db7e2a087761a913b2abfb19e86181"}]}, "importer": "magenta-drums"},
     {"id": "stemgmd", "name": "StemGMD", "use": ["drums", "separation"], "hours": 1224, "gb": 1130,
      "what": "GMD rendered into isolated per-piece drum stems on 10 kits (drum sub-separation)",
      "licence": "CC BY 4.0", "verdict": "train",
@@ -102,6 +108,9 @@ CATALOG: list[dict] = [
      "licence_quote": "Zenodo record licence: cc-by-4.0", "licence_url": "https://zenodo.org/records/4603870",
      "attribution": "BabySlakh (Manilow et al. 2019), CC BY 4.0",
      "caveat": "as Slakh2100; 16 kHz, so a test set rather than training material",
+     # Track00001-Track00020 of Slakh2100 (its Zenodo record says so), in no split folders: read
+     # with Slakh2100 it would repeat its songs, perhaps in another split. Skipped then (subset_of).
+     "subset_of": "slakh2100",
      "source": {"zenodo": "4603870"}, "importer": "slakh"},
     {"id": "aam", "name": "AAM: Artificial Audio Multitracks", "use": ["drums", "bass", "melody", "separation"], "hours": 158, "gb": 190,
      "what": "3,000 generated songs played with real instrument samples: stems, mixes, MIDI, onsets, beats, chords, melody labels",
@@ -271,6 +280,24 @@ BY_ID = {e["id"]: e for e in CATALOG}
 TRAINABLE = ("train",)
 
 
+def subsets_to_skip(dirs) -> dict:
+    """{dir: why} for the library datasets in `dirs` that are part of another library also in `dirs`
+    (BabySlakh's songs are Slakh2100's Track00001-00020): read together, the same songs would be
+    trained on and scored on, so only the full library is read."""
+    ids = {}
+    for d in dirs:
+        try:
+            man = json.loads((Path(d) / "manifest.json").read_text())
+        except (OSError, ValueError):
+            continue
+        lib = (man.get("library") or {}).get("id")
+        if lib:
+            ids[str(d)] = lib
+    present = set(ids.values())
+    return {d: f"{BY_ID[i]['name']} is part of {BY_ID[BY_ID[i]['subset_of']]['name']}, also read: skipped"
+            for d, i in ids.items() if i in BY_ID and BY_ID[i].get("subset_of") in present}
+
+
 def entry(lib_id: str) -> dict:
     e = BY_ID.get(lib_id)
     if not e:
@@ -301,33 +328,60 @@ def source_files(e: dict) -> list[dict]:
     src = e["source"]
     if src.get("zenodo"):
         return zenodo_files(src["zenodo"], src.get("files"))
-    return [{"name": u.rsplit("/", 1)[-1], "url": u, "size": 0, "md5": None} for u in src.get("urls", [])]
+    out = []
+    for u in src.get("urls", []):
+        f = u if isinstance(u, dict) else {"url": u}
+        out.append({"name": f["url"].rsplit("/", 1)[-1], "url": f["url"], "size": int(f.get("size") or 0),
+                    "md5": f.get("md5")})
+    return out
 
 
 def download(url: str, dest: Path, size: int = 0, md5: str | None = None) -> Path:
-    """Downloads url to dest, resuming a partial download; checks the MD5 when given."""
+    """Downloads url to dest, resuming a partial download. The size is checked against `size` or,
+    without one, the server's Content-Length (a cut-off download is kept to resume, never
+    unpacked), and the MD5 when given."""
     if dest.exists() and (not size or dest.stat().st_size == size):
         return dest
     part = dest.with_name(dest.name + ".part")
     have = part.stat().st_size if part.exists() else 0
-    req = urllib.request.Request(url, headers={"Range": f"bytes={have}-"} if have else {})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        if have and r.status != 206:
-            have = 0  # the server ignored the range: start over
-        total = have + int(r.headers.get("Content-Length") or 0)
-        done, last = have, 0.0
-        with open(part, "ab" if have else "wb") as f:
-            while True:
-                chunk = r.read(1 << 20)
-                if not chunk:
-                    break
-                f.write(chunk)
-                done += len(chunk)
-                if total and done / total - last >= 0.02:
-                    last = done / total
-                    print(f"  {dest.name}: {done / 1e9:.2f} of {total / 1e9:.2f} GB ({100 * last:.0f}%)", flush=True)
-    if size and part.stat().st_size != size:
-        raise SystemExit(f"{dest.name}: got {part.stat().st_size} bytes, expected {size}; run again to resume")
+    if size and have > size:
+        part.unlink()
+        have = 0
+    total = size
+    if not (size and have == size):  # else: all there, only the checks are left
+        req = urllib.request.Request(url, headers={"Range": f"bytes={have}-"} if have else {})
+        try:
+            r = urllib.request.urlopen(req, timeout=120)
+        except urllib.error.HTTPError as e:
+            if e.code != 416 or not have:
+                raise
+            # Nothing past `have`: the part is complete or longer than the file. Start over.
+            part.unlink()
+            have = 0
+            r = urllib.request.urlopen(urllib.request.Request(url), timeout=120)
+        with r:
+            if have and r.status != 206:
+                have = 0  # the server ignored the range: start over
+            length = r.headers.get("Content-Length")
+            if length is not None:
+                total = have + int(length)
+                if size and total != size:
+                    raise SystemExit(f"{dest.name}: the server has {total} bytes, the catalogue expects {size}: "
+                                     "the file changed upstream; check the source before using it")
+            done, last = have, 0.0
+            with open(part, "ab" if have else "wb") as f:
+                while True:
+                    chunk = r.read(1 << 20)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    done += len(chunk)
+                    if total and done / total - last >= 0.02:
+                        last = done / total
+                        print(f"  {dest.name}: {done / 1e9:.2f} of {total / 1e9:.2f} GB ({100 * last:.0f}%)", flush=True)
+    got = part.stat().st_size
+    if total and got != total:
+        raise SystemExit(f"{dest.name}: got {got} bytes, expected {total} (the download was cut off); run again to resume")
     if md5:
         h = hashlib.md5()
         with open(part, "rb") as f:

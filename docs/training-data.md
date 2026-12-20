@@ -48,6 +48,20 @@ python3 -m training.libraries credits ~/backtrack-training/libraries/*          
 used where it is; FLAC is converted once to 22.05 kHz mono WAV (the rate the models work at), with
 ffmpeg or, without it, `pip install soundfile`. `--limit N` imports about N songs.
 
+Downloads resume where they stopped (run the same command again) and are checked before they are
+unpacked: the size against the catalogue or, where it has none, the server's Content-Length (a
+cut-off download is kept to resume, never unpacked), and the MD5 where it is known (Zenodo's
+per-file checksums; for E-GMD and the Groove MIDI Dataset, the size and MD5 Google Cloud Storage
+publishes for the archives).
+
+**Splits.** Slakh2100 keeps its own train / validation / test folders (and its `omitted` folder,
+duplicate songs, is skipped); E-GMD and Groove keep the splits in their CSVs; a library without
+splits gets a stable 80/10/10 split by song. BabySlakh is Slakh2100's Track00001-Track00020 (its
+Zenodo record says so) without split folders, so on its own it gets the 80/10/10 split; read
+together with Slakh2100 (both in `libraries.use`, or both given as `--library`), the same songs
+could land in Slakh2100's training split and BabySlakh's test split, so BabySlakh is skipped then
+(the training and evaluation logs say so) and only Slakh2100 is read.
+
 Importers exist for **Slakh2100**, **BabySlakh**, **E-GMD** and the **Groove MIDI Dataset**. The
 other trainable entries can be downloaded with `fetch` and need an importer for their labels
 before training can read them (GuitarSet's JAMS, AAM's annotation files, the choral sets' f0 and
