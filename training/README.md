@@ -194,8 +194,12 @@ allows `--resume`; `.history.json` keeps the loss and valid score per epoch.
 **Unattended runs.** The checkpoint (`<out>.pt`, with the history) and `<out>.history.json`
 are rewritten atomically after every epoch, so an interrupted run loses at most the epoch in
 progress: rerun the same command with `--resume` (keep `--epochs`, `--batch` and the data the
-same; the learning-rate schedule depends on them). `--resume` with no checkpoint starts from
-scratch. `--patience N` stops when the valid mean class F has not improved for N epochs
+same; the learning-rate schedule depends on them, and a checkpoint made for another number of
+steps is refused before training starts). The checkpoint also keeps every random state (Python,
+NumPy, the batch sampler, PyTorch, CUDA), so a resumed run trains exactly as an uninterrupted one
+would (an older checkpoint without them resumes without them). It is read with
+`torch.load(weights_only=True)`: tensors and plain values only; one holding anything else is
+refused with a message to delete it. `--resume` with no checkpoint starts from scratch. `--patience N` stops when the valid mean class F has not improved for N epochs
 (0, the default, is off); `--minutes M` stops after M minutes. The GGUF is also written
 atomically. The last line is one summary:
 

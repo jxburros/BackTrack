@@ -9,10 +9,14 @@
 #
 # Each Surveil installer carries the same backtrack-surveil the release
 # archives do (built here with the release flags) and the models in weights/.
-# BackTrack Explode gets its installer once backtrack-explode exists.
+# BackTrack Explode gets its installer when it ships with a trained model
+# (milestone S3; docs/desktop.md, "Adding Explode").
 #
-# Runs on changes to the desktop shell or the page, and from release.yml,
-# which attaches the installers to the GitHub Release.
+# Runs on changes to anything an installer carries (the desktop shell, the page,
+# the binary's sources and build, the models), and from release.yml, which
+# attaches the installers to the GitHub Release. Actions are pinned to commits
+# (the ones release.yml uses) except Swatinem/rust-cache, which is skipped for
+# release builds (no cache from other branches reaches a published installer).
 name: desktop
 
 on:
@@ -21,11 +25,33 @@ on:
     paths:
       - "desktop/**"
       - "ui/**"
+      - "apps/surveil/**"
+      - "core/**"
+      - "server/**"
+      - "cmake/**"
+      - "third_party/**"
+      - "weights/**"
+      - "CMakeLists.txt"
+      - "package.json"
+      - "package-lock.json"
+      - "scripts/install-vendor.js"
+      - ".release/version.cmake"
       - ".github/workflows/desktop.yml"
   pull_request:
     paths:
       - "desktop/**"
       - "ui/**"
+      - "apps/surveil/**"
+      - "core/**"
+      - "server/**"
+      - "cmake/**"
+      - "third_party/**"
+      - "weights/**"
+      - "CMakeLists.txt"
+      - "package.json"
+      - "package-lock.json"
+      - "scripts/install-vendor.js"
+      - ".release/version.cmake"
       - ".github/workflows/desktop.yml"
   workflow_dispatch:
   workflow_call:
@@ -71,17 +97,25 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "20"
 
-      - uses: dtolnay/rust-toolchain@stable
+      # rustup comes with every hosted runner: no third-party action needed for the toolchain.
+      - name: Rust toolchain (stable)
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
 
+      # Not for release builds (workflow_call from release.yml sets inputs.ref).
       - uses: Swatinem/rust-cache@v2
+        if: ${{ !inputs.ref }}
         with:
           workspaces: desktop/src-tauri
 
@@ -133,7 +167,7 @@ jobs:
           node collect.mjs BackTrack "${{ matrix.asset-key }}" ../dist
 
       - name: Upload installers
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-${{ matrix.asset-key }}
           path: dist/*

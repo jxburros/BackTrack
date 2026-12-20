@@ -75,6 +75,7 @@ jobs:
     - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
       with:
         node-version: '20'
+    # Not pinned to a commit: no pinned setup-python commit is recorded in this repository yet.
     - uses: actions/setup-python@v5
       with:
         python-version: '3.12'
@@ -108,6 +109,14 @@ jobs:
         echo "::error::${{ matrix.bin-name }} not found"; exit 1
     - name: Sanity check (--version)
       run: '"${{ steps.locate.outputs.path }}" --version'
+    # The core unit tests, built with the release flags (static, the shipped CPU features).
+    - name: Unit tests
+      run: |
+        cmake --build build --target backtrack-tests --config Release -j 4
+        for cand in build/backtrack-tests build/Release/backtrack-tests.exe build/backtrack-tests.exe; do
+          if [ -f "$cand" ]; then "./$cand"; exit $?; fi
+        done
+        echo "::error::backtrack-tests not found"; exit 1
     - name: Smoke test
       run: python scripts/smoke-test.py "${{ steps.locate.outputs.path }}"
     - name: Run the shipped models
@@ -203,7 +212,8 @@ jobs:
         DISPATCH_TAG: ${{ fromJSON(needs.plan.outputs.apps)['backtrack'].tag }}
       run: |
         tag="$RELEASE_TAG"
-        [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::invalid release tag"; exit 1; }
+        # vMAJOR.MINOR.PATCH, with a SemVer pre-release suffix on the preview channel (-preview.1, -rc.2, ...)
+        [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] || { echo "::error::invalid release tag $tag"; exit 1; }
         name="backtrack-surveil-wasm-$tag.zip"
         stage=$(mktemp -d)
         cp build-wasm/surveil.mjs build-wasm/surveil-core.mjs build-wasm/surveil-core.wasm wasm/README.md "$stage/"

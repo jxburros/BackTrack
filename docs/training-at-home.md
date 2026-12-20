@@ -231,6 +231,9 @@ python -m pip install torch
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 ```
 
+CI checks the training code with NumPy 2.5.5 and PyTorch 2.16.0 (CPU); newer versions are
+expected to work, and those two are the ones to fall back to if one doesn't.
+
 Check that PyTorch sees the GPU:
 
 ```bash
@@ -492,11 +495,16 @@ python -m training.pipeline --config ~/backtrack-training/pipeline.json --run la
 ```
 
 Finished steps are skipped, the render and perform steps carry on where they stopped, and
-training continues from its last epoch (as long as the training settings are unchanged).
+training continues from its last epoch (as long as the training settings are unchanged), with
+the same random draws it would have made without the stop. Ctrl+C (or closing the terminal, or
+the scheduler stopping the task) also stops whatever the pipeline had started: Song Deck's
+renderer, the trainer.
 
 To grow the data later, raise `render.songs` (new songs are added, nothing is rendered twice) or
 `perform.takes` (more covers of each song), and run again. A run where nothing changed since the
-last one does not train again (`train.skip_if_unchanged`).
+last one does not train again (`train.skip_if_unchanged`): the same songs, takes, libraries and
+settings, and the same training code (the files in `training/`, by content, so an update or an
+edit of your own trains again).
 
 Already have a dataset rendered with the same options (the same seed, seconds, stems)? Point
 `dataset` at it and the render step keeps it.
@@ -657,7 +665,8 @@ In Song Deck: Services → Connections → Connect a service → **BackTrack Sur
 `backtrack-surveil`, `http://127.0.0.1:8826`), then turn on **Use specialist transcribers** in the
 separation settings (Quality). Song Deck sends drum stems to it. If Song Deck installed its own
 copy (Settings → Models and hardware), stop that one or start yours on another port
-(`--port 8827`) and set that address in the connection.
+(`--port 8836`; 8827 is Explode's, 8828 is planned for the theory app) and set that address in
+the connection.
 
 ### Making it the release model
 

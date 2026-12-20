@@ -8,7 +8,7 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const [buildDir, audioDir, native] = process.argv.slice(2);
 if (!buildDir || !audioDir) {
@@ -51,7 +51,7 @@ const models = [
   { label: 'placeholder', model: surveil.loadPlaceholder('pitched'), clip: 'melody.wav', source: 'melody', arg: 'placeholder' },
   { label: 'placeholder-drums', model: surveil.loadPlaceholder('drums'), clip: 'drums.wav', source: 'drums', arg: 'placeholder-drums' },
 ];
-const weights = resolve(new URL('..', import.meta.url).pathname, 'weights');
+const weights = resolve(fileURLToPath(new URL('..', import.meta.url)), 'weights');
 for (const f of readdirSync(weights).filter((f) => f.endsWith('.gguf'))) {
   const id = f.replace(/\.gguf$/, '');
   const model = surveil.loadModel(readFileSync(join(weights, f)), id);
@@ -84,6 +84,16 @@ try {
   check(e.name === 'AbortError', 'cancel from the progress hook');
 }
 try {
+  surveil.transcribe(models[1].model, mono, rate, { source: 'drums' }, {
+    onProgress: () => {
+      throw new RangeError('hook failed');
+    },
+  });
+  check(false, 'an exception from the progress hook comes out as a SurveilError');
+} catch (e) {
+  check(e.name === 'SurveilError' && e.cause instanceof RangeError, 'an exception from the progress hook comes out as a SurveilError');
+}
+try {
   surveil.transcribe(models[1].model, mono, rate, { source: 'kazoo' });
   check(false, 'unknown source is refused');
 } catch (e) {
@@ -94,6 +104,16 @@ try {
   check(false, 'junk GGUF is refused');
 } catch (e) {
   check(e.name === 'SurveilError', 'junk GGUF is refused');
+}
+{
+  const extra = surveil.loadPlaceholder('drums');
+  surveil.unloadModel(extra);
+  try {
+    surveil.transcribe(extra, mono, rate, { source: 'drums' });
+    check(false, 'an unloaded model is refused');
+  } catch (e) {
+    check(e.name === 'SurveilError' && /handle/.test(e.message), 'an unloaded model is refused');
+  }
 }
 // The model still works after the errors.
 check(surveil.transcribe(models[1].model, mono, rate, { source: 'drums' }).notes.length > 0, 'still works after errors');
