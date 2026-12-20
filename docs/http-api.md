@@ -153,7 +153,7 @@ The rules above apply unchanged (bind address, auth, CORS, errors, jobs, body si
 
 ### `POST /separate`
 
-Song Deck's `SeparationBridgeRequest`, plus `passes` and `format`:
+Song Deck's `SeparationBridgeRequest`, plus `passes`, `format`, `chunk` and `overlap`:
 
 ```jsonc
 {
@@ -162,7 +162,9 @@ Song Deck's `SeparationBridgeRequest`, plus `passes` and `format`:
   "model": "placeholder",      // optional: a model id from /info
   "augment": true,             // optional: average 2 passes (plain, then flipped and swapped)
   "passes": 3,                 // optional, 1-4, overrides augment: plain, flip + swap, flip, swap
-  "format": "pcm16"            // optional: pcm16 (default), pcm24 or float32
+  "format": "pcm16",           // optional: pcm16 (default), pcm24 or float32
+  "chunk": 20,                 // optional: chunk seconds, 2-60 (default: the model's, 20)
+  "overlap": 1                 // optional: overlap seconds, 0.1 to half the chunk (default 1)
 }
 ```
 
@@ -170,50 +172,68 @@ Response, Song Deck's `SeparationBridgeResponse` plus details:
 
 ```jsonc
 {
-  "stems": { "vocals": "<WAV base64>", "drums": "...", "bass": "...", "other": "..." },
+  "stems": { "bass": "<WAV base64>", "drums": "...", "other": "...", "vocals": "..." },
+  "names": ["drums", "bass", "vocals", "other"],   // the stems in the order asked for
   "model": "placeholder",
-  "passes": 2,
+  "passes": 2,                 // as asked
+  "passes_computed": 1,        // fewer when extra passes can't change the stems (the placeholder)
   "placeholder": true,
   "sample_rate": 44100,        // every stem: 44.1 kHz stereo, as long as the input
   "seconds": 221.4,
-  "chunks": 12
+  "chunks": 12,
+  "peaks": { "bass": 0.41, "drums": 0.87, "other": 0.33, "vocals": 0.52 },  // largest |sample|
+  "mix_peak": 0.98,            // of the 44.1 kHz stereo mix
+  "clipped": false             // true when a stem went past full scale in pcm16/pcm24
 }
 ```
+
+`stems` is an object keyed by name, and JSON objects have no order (the server writes the keys
+sorted); `names` keeps the order asked for.
 
 Which stems come back:
 
-- The ones asked for, in that order. A stem the model can't make is a 400 that lists what it
-  can make (Song Deck's adapter drops those before asking, from `/info`).
-- `other` or `instrumental` holds everything not in the other stems asked for, so
+- The ones asked for (names are trimmed: `" vocals"` is `vocals`), listed in that order in
+  `names`. A stem the model can't make is a 400 that lists what it can make (Song Deck's adapter
+  drops those before asking, from `/info`).
+- `other` or `instrumental` asked for with other stems holds the model's stems not asked for, so
   `["vocals", "instrumental"]` is a two-stem split. Asking for both is a 400.
-- When neither is asked for, `other` is added with the rest, so the stems always sum to the mix:
-  `["vocals"]` gives `vocals` and `other`.
+- `instrumental` never holds the vocals: `["instrumental"]` alone is the mix minus the vocals
+  (they are computed and left out), and `["drums", "instrumental"]` is drums and bass + other.
+- `["other"]` alone is the model's own `other`: the mix minus its vocals, drums and bass.
+- Otherwise, when nothing asked for can hold the rest, `other` is added with it, so the stems
+  sum to the mix: `["vocals"]` gives `vocals` and `other`.
 
-The stems sum to the input resampled to 44.1 kHz stereo (mono is doubled; with more channels,
-even ones go left and odd ones right), exactly in `float32` and to within the rounding of each
-stem in `pcm16` and `pcm24`.
+The stems sum to the input resampled to 44.1 kHz stereo, except where a request leaves stems
+out (the two cases above). Mono is doubled; 3-8 channels are folded down from the standard WAV
+and FLAC layouts (centre to both sides at -3 dB, surrounds to their side at -3 dB, LFE left
+out, normalised so the fold can't clip); more channels go even left, odd right. In `float32`
+the sum holds to within about 1e-6 (float rounding); in `pcm16` and `pcm24`, to within the
+rounding of each stem, unless a stem goes past full scale: pcm clips it, which `clipped` and
+`peaks` report. Use `float32` for loud masters.
+
+`augment` and `passes` average passes with the input's polarity flipped and channels swapped.
+The placeholder's masks ignore both, so extra passes can't change its stems: it computes one
+(`passes_computed`) and reports `passes` as asked.
 
 While a job runs, `GET /health` reports its `stage` as `decode`, `resample`, then
-`chunk 3/12, pass 1/2` per chunk and pass, then `stems` and `encode`.
+`chunk 3/12, pass 1/2` per chunk and pass, then `encode`.
 
-### `GET /info`
+**Length limit.** The response is one JSON text with every stem as base64 WAV: 235,200
+characters per stem and second in `pcm16` (352,800 in `pcm24`, 470,400 in `float32`). A
+browser's `res.json()` can't take a text longer than V8's string limit, 2^29 - 24 (about
+537 million) characters, so the practical limits are:
 
-```jsonc
-{
-  "name": "BackTrack Explode", "app": "explode", "version": "0.7.0", "role": "separation",
-  "models": [
-    { "id": "placeholder", "name": "Explode placeholder (masks, no training)",
-      "stems": ["vocals", "drums", "bass", "other"], "on_request_stems": ["instrumental"],
-      "placeholder": true, "license": "MIT", "version": "0.7.0" }
-  ],
-  "model": "placeholder",                            // the default model
-  "stems": ["vocals", "drums", "bass", "other"],     // the default model's, as Song Deck reads them
-  "on_request_stems": ["instrumental"],
-  "sample_rate": 44100, "device": "CPU", "augment": true, "max_passes": 4,
-  "formats": ["pcm16", "pcm24", "float32"],
-  "capabilities": ["SOURCE_SEPARATION", "VOCAL_ISOLATION", "STEM_OUTPUT"]
-}
-```
+| Stems | `pcm16`           | `pcm24`           | `float32`         |
+| ----- | ----------------- | ----------------- | ----------------- |
+| 2     | 1141 s (19.0 min) | 760 s (12.7 min)  | 570 s (9.5 min)   |
+| 4     | 570 s (9.5 min)   | 380 s (6.3 min)   | 285 s (4.75 min)  |
+
+`/info` gives `response_chars_per_stem_second` and `max_response_seconds_hint` (for its default
+stems) so a client can check before sending. A client that parses the response without holding
+it in one JavaScript string is limited only by memory. The server holds the encoded stems and
+then the response text: two to three times the response size at its peak (about 3 GB for 10
+minutes of four `float32` stems). Per-stem downloads or a zip would remove the limit, but change
+the contract and need Song Deck to follow.
 
 ### Using it from Song Deck
 
