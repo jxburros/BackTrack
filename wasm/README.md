@@ -35,7 +35,7 @@ node wasm/test.mjs build-wasm test-audio build/backtrack-surveil
 import { createSurveil } from './surveil.mjs';
 
 const surveil = await createSurveil();   // or { wasmBinary } or { locateFile } to find the .wasm
-const model = surveil.loadModel(ggufBytes, 'surveil-drums-0.1.0');   // model.info: the GGUF metadata
+const model = surveil.loadModel(ggufBytes, 'surveil-drums-0.2.0');   // model.info: the GGUF metadata
 const result = surveil.transcribe(model, monoFloat32, 44100, { source: 'drums', context: { tempo: 120 } }, {
   onProgress: (stage, fraction) => false,   // return true to cancel
 });
@@ -44,8 +44,16 @@ const result = surveil.transcribe(model, monoFloat32, 44100, { source: 'drums', 
 
 The request takes the transcription contract's fields other than the audio (`source`,
 `pitch_bends`, `context`) and the note-picking thresholds. Errors throw `SurveilError`; a cancel
-throws one named `AbortError`. `loadPlaceholder('pitched' | 'drums')` gives the built-in
-placeholder models, for tests.
+throws one named `AbortError`. An exception thrown by `onProgress` stops the job and comes out as a
+`SurveilError` with the original as its `cause`; a model or song too large for the WebAssembly heap
+(at most 2 GB) throws one saying it is out of memory. `loadPlaceholder('pitched' | 'drums')` gives
+the built-in placeholder models, for tests.
+
+A loaded model stays in the module's memory (about the size of its GGUF) until it is unloaded:
+
+```js
+surveil.unloadModel(model);   // frees it; the handle is then refused
+```
 
 ## Design
 
