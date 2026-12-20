@@ -242,3 +242,11 @@ if (BACKTRACK_BUILD_TESTS)
                  COMMAND ${CMAKE_COMMAND} -E compare_files ${CMAKE_CURRENT_SOURCE_DIR}/design/${kit} ${CMAKE_CURRENT_SOURCE_DIR}/ui/${kit})
     endforeach()
 endif()
+
+# Explode's pipeline tests (tests/explode_tests.cpp).
+if (BACKTRACK_BUILD_TESTS)
+    add_executable(backtrack-explode-tests tests/explode_tests.cpp apps/explode/explode.cpp)
+    target_include_directories(backtrack-explode-tests PRIVATE apps/explode)
+    target_link_libraries(backtrack-explode-tests PRIVATE backtrack-core Threads::Threads)
+    add_test(NAME backtrack-explode-tests COMMAND backtrack-explode-tests)
+endif()

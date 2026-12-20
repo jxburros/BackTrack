@@ -21,7 +21,7 @@ combine it with others where they're stronger.
 
 | Interface   | Details                                                                                                                                                                                                                                                                                   |
 | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| CLI         | Input file, `--stems`, `--model`, `--device`, `--passes` (averaging), output format (WAV 16/24/32-bit float)                                                                                                                                                                              |
+| CLI         | Input file, `--stems`, `--model`, `--passes`/`--augment` (averaging), `--format` (WAV pcm16, pcm24, float32), `--chunk`/`--overlap`, `--threads`. No `--device` yet: the placeholder runs on the CPU without ggml; GGUF models (S2) bring it, as Surveil has                              |
 | HTTP server | Song Deck's separation contract: `POST /separate` with `stems`, `model` and `augment`; returns `stems`, `model` and `passes`. Also `GET /info` (models, stems, `on_request_stems`), `GET /health`, `POST /cancel`. Loopback only by default; optional key; CORS for Song Deck. Port 8827. |
 | Web page    | Served by the binary: file in, stem choice, progress, preview players, download                                                                                                                                                                                                           |
 | WebAssembly | Only for a small model, if one turns out usable. Not a goal for 0.1                                                                                                                                                                                                                       |
@@ -29,8 +29,10 @@ combine it with others where they're stronger.
 ## How it works
 
 1. Decode and resample to 44.1 kHz stereo.
-2. Process in chunks with overlap, crossfading the results. This keeps memory flat for long songs
-   and gives progress and cancellation per chunk.
+2. Process in chunks with overlap, crossfading the results, on several threads, and hand each
+   finished stretch of stems on (to the files, or the response's base64) as soon as no later
+   chunk overlaps it. Memory is the mix plus the chunks in flight, not a multiple of the song,
+   and progress and cancellation work per chunk.
 3. **Model** (ggml, weights from GGUF). Start with a band-split RoFormer-style design. It
    estimates a mask over the spectrogram per stem, using attention across time and frequency
    bands. That suits ggml well: it's built from the same pieces as an LLM (matrix multiplies,
@@ -39,7 +41,8 @@ combine it with others where they're stronger.
 4. Make the stems sum back to the mix (residual shared out), the way Song Deck's `reconcileParts`
    does. It also makes the separator a well-behaved member of Song Deck's ensemble.
 5. **Averaging** (`augment`): polarity-flipped and channel-swapped passes, averaged. `passes` is
-   reported back.
+   reported back. A model whose output only flips or swaps with its input (the placeholder's
+   masks) gains nothing from them, so it computes one (`passes_computed`).
 
 ## Stems, in order
 
@@ -104,13 +107,18 @@ separate`, `audio.stems`, `audio.sample_rate`, chunk and overlap settings, `gene
 
 **S0 as built (0.7.0).** `backtrack-explode` separates on the command line, serves `POST /separate`,
 `GET /info` (`stems`, `on_request_stems`), `GET /health` and `POST /cancel` on port 8827, and
-serves the page in the blast-zone theme. Chunks of 20 s overlap by 1 s and crossfade; a
+serves the page in the blast-zone theme. Chunks of 20 s (the model's setting; `--chunk` 2-60 s)
+overlap by at least 1 s, spread evenly so none is short, crossfade with normalised weights and
+run on up to 4 threads; stems are streamed to disk or into the response as they are finished. A
 2048-point STFT goes to the model; the residual is shared out by power, so the stems sum to the
 mix (checked in the unit tests and the smoke test, and through Song Deck's own adapter). Passes
-are plain, flip + swap, flip and swap. The placeholder model uses masks from
-harmonic/percussive median filtering, the low band and centred bins, for vocals, drums, bass and
-other, with instrumental on request. Not in S0: GGUF separation models (S2), GPU devices,
-releases (S3). See [apps/explode/README.md](../../apps/explode/README.md).
+are plain, flip + swap, flip and swap (the placeholder computes one: its masks ignore polarity
+and channel order). The placeholder model uses masks from harmonic/percussive median filtering,
+the low band and centred bins, for vocals, drums, bass and other, with instrumental (the mix
+minus the vocals) on request. Not in S0: GGUF separation models (S2), GPU devices (`--device`),
+releases (S3), and a response that isn't one JSON body (past about 9.5 minutes of four pcm16
+stems, a browser can't parse it; per-stem downloads need a contract change with Song Deck). See
+[apps/explode/README.md](../../apps/explode/README.md).
 
 ## Ideas for later
 
@@ -125,5 +133,6 @@ releases (S3). See [apps/explode/README.md](../../apps/explode/README.md).
   schedule.
 - **Quality gap** with research separators trained on bigger datasets. Song Deck's ensemble softens
   this: the separator only has to win where it's strong.
-- **GPU memory** for long songs: chunking keeps it bounded; set chunk sizes by device.
+- **GPU memory** for long songs: chunking keeps it bounded; set chunk sizes by device (and
+  `max_parallel` to 1 for a model that fills the GPU itself).
 - **Licence records:** keep a per-model record of every source, and ship it in the GGUF metadata.

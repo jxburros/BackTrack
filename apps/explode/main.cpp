@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <thread>
@@ -35,17 +36,25 @@ usage:
   backtrack-explode --version | --help
 
 separate:
-  --stems A,B,...       stems to write (default: the model's, vocals,drums,bass,other);
-                        "instrumental" (on request) or "other" holds the rest
+  --stems A,B,...       stems to write (default: the model's, vocals,drums,bass,other).
+                        "other" or "instrumental" (on request) holds what the others don't;
+                        "instrumental" never holds the vocals (alone it is the mix minus the
+                        vocals), and "other" alone is the model's own other stem
   --augment             average two passes (plain, then polarity-flipped and channel-swapped)
-  --passes N            1-4 passes, averaged: plain, flip + swap, flip, swap (default 1)
-  --format F            pcm16 | pcm24 | float32 (default pcm24)
-  -o, --output DIR      folder for the stems (default: INPUT's name with -stems)
+  --passes N            1-4 passes, averaged: plain, flip + swap, flip, swap (default 1). The
+                        placeholder's masks ignore polarity and channel order, so it computes one
+  --format F            pcm16 | pcm24 | float32 (default pcm24). pcm clips stems past full
+                        scale (reported); float32 keeps them exact
+  -o, --output DIR      folder for the stems, DIR/<stem>.wav (default: INPUT's name with -stems);
+                        files of the same names are replaced
   --json FILE           also write the bridge response, without the audio ("-" for stdout)
-  --chunk SECONDS       chunk length (default 20); chunks overlap by 1 s
 
-models (separate and serve):
+separate and serve:
   --model ID            model id from `models` (default: the first)
+  --chunk SECONDS       chunk length, 2-60 (default: the model's, 20)
+  --overlap SECONDS     chunk overlap, 0.1 to half the chunk (default: the model's, 1)
+  --threads N           chunks separated at once (default: up to 4, one per CPU); each 20 s
+                        chunk in flight needs about 200 MB
 
 serve:
   --host H              bind address (default 127.0.0.1)
@@ -58,7 +67,9 @@ serve:
   --quiet               no per-request log lines
   --watch-stdin         stop when standard input closes (for an app that starts the server)
 
-Stems are 44.1 kHz stereo and sum to the input (as 44.1 kHz stereo).
+Stems are 44.1 kHz stereo and sum to the input (as 44.1 kHz stereo; 3-8 channels are folded
+down, LFE left out), except when a request leaves stems out ("instrumental" without "vocals",
+"other" alone).
 )";
 
 std::atomic<bool> g_interrupted{false};
@@ -84,6 +95,10 @@ backtrack::WavFormat parse_format(const std::string & f) {
     throw BadInput("unknown format '" + f + "' (pcm16, pcm24 or float32)");
 }
 
+const char * format_name(backtrack::WavFormat f) {
+    return f == backtrack::WavFormat::pcm16 ? "pcm16" : f == backtrack::WavFormat::pcm24 ? "pcm24" : "float32";
+}
+
 int parse_passes(double v) {
     if (v != std::floor(v) || v < 1 || v > 4) throw BadInput("passes must be a whole number from 1 to 4");
     return int(v);
@@ -94,8 +109,25 @@ std::vector<std::string> split_list(const std::string & s) {
     std::stringstream ss(s);
     std::string part;
     while (std::getline(ss, part, ','))
-        if (!part.empty()) out.push_back(part);
+        if (!part.empty()) out.push_back(part);  // plan_stems trims the names
     return out;
+}
+
+// --chunk, --overlap and --threads (separate and serve), checked before any audio is read.
+double positive_seconds(double v, const char * what) {
+    if (!(v > 0)) throw BadInput(std::string(what) + " must be a positive number of seconds");
+    return v;
+}
+
+void read_chunking(const Args & a, explode::Options & opt) {
+    if (a.opts.count("--chunk")) opt.chunk_seconds = positive_seconds(to_number(a.get("--chunk"), "--chunk"), "--chunk");
+    if (a.opts.count("--overlap")) opt.overlap_seconds = positive_seconds(to_number(a.get("--overlap"), "--overlap"), "--overlap");
+    if (a.opts.count("--threads")) {
+        const double t = to_number(a.get("--threads"), "--threads");
+        if (t != std::floor(t) || t < 1 || t > explode::kMaxThreads)
+            throw BadInput("--threads must be a whole number from 1 to " + std::to_string(explode::kMaxThreads));
+        opt.threads = int(t);
+    }
 }
 
 json model_json(const explode::ModelInfo & m) {
@@ -103,10 +135,30 @@ json model_json(const explode::ModelInfo & m) {
             {"placeholder", m.placeholder}, {"license", m.license}, {"version", m.version}};
 }
 
-// The bridge response's fields other than the audio.
-json result_meta(const explode::Result & r) {
-    return {{"model", r.model},           {"passes", r.passes},         {"placeholder", r.placeholder},
-            {"sample_rate", explode::kSampleRate}, {"seconds", r.seconds}, {"chunks", r.chunks}};
+// The stems past full scale in `format` (pcm clamps them, so they no longer sum to the mix).
+std::vector<std::string> clipped_stems(const explode::Summary & r, backtrack::WavFormat format) {
+    std::vector<std::string> out;
+    for (size_t i = 0; i < r.names.size(); i++)
+        if (explode::clips(r.peaks[i], format)) out.push_back(r.names[i]);
+    return out;
+}
+
+// The bridge response's fields other than the audio. `names` is the stems in the order asked
+// for (the `stems` object's keys come out sorted).
+json result_meta(const explode::Summary & r, backtrack::WavFormat format) {
+    json peaks = json::object();
+    for (size_t i = 0; i < r.names.size(); i++) peaks[r.names[i]] = r.peaks[i];
+    return {{"model", r.model},
+            {"passes", r.passes},
+            {"passes_computed", r.passes_computed},
+            {"placeholder", r.placeholder},
+            {"sample_rate", explode::kSampleRate},
+            {"seconds", r.seconds},
+            {"chunks", r.chunks},
+            {"names", r.names},
+            {"peaks", peaks},
+            {"mix_peak", r.mix_peak},
+            {"clipped", !clipped_stems(r, format).empty()}};
 }
 
 backtrack::Progress terminal_progress(int & last) {
@@ -122,46 +174,134 @@ backtrack::Progress terminal_progress(int & last) {
     return progress;
 }
 
+// The stems' files, written as the stems are finished: DIR/<stem>.wav.part, renamed when all
+// are complete and removed if anything fails.
+struct StemFiles {
+    std::vector<fs::path> paths;
+    std::vector<std::ofstream> files;
+    bool done = false;
+
+    StemFiles(const fs::path & dir, const std::vector<std::string> & names, size_t frames, backtrack::WavFormat format) {
+        const std::vector<uint8_t> header = explode::wav_header(frames, format);
+        for (const std::string & n : names) {
+            paths.push_back(dir / (n + ".wav"));
+            files.emplace_back(part(paths.back()), std::ios::binary);
+            if (!files.back()) throw BadInput("cannot write " + part(paths.back()).string());
+            write(files.size() - 1, header);
+        }
+    }
+    ~StemFiles() {
+        if (done) return;
+        files.clear();
+        std::error_code ec;
+        for (const auto & p : paths) fs::remove(part(p), ec);
+    }
+    static fs::path part(const fs::path & p) { return fs::path(p.string() + ".part"); }
+    void write(size_t i, const std::vector<uint8_t> & bytes) {
+        files[i].write(reinterpret_cast<const char *>(bytes.data()), std::streamsize(bytes.size()));
+        if (!files[i]) throw BadInput("cannot write " + part(paths[i]).string());
+    }
+    void finish() {
+        for (size_t i = 0; i < files.size(); i++) {
+            files[i].close();
+            if (!files[i]) throw BadInput("cannot write " + part(paths[i]).string());
+        }
+        for (const auto & p : paths) {
+            std::error_code ec;
+            fs::rename(part(p), p, ec);
+            if (ec) {  // Windows will not rename over an existing file
+                fs::remove(p, ec);
+                fs::rename(part(p), p, ec);
+            }
+            if (ec) throw BadInput("cannot write " + p.string() + ": " + ec.message());
+        }
+        done = true;
+    }
+};
+
 int cmd_separate(const Args & a) {
     if (a.positional.size() != 1) throw BadInput("give exactly one input file (see --help)");
     const std::string input = a.positional[0];
     explode::Registry registry;
     const explode::Model & model = registry.get(a.get("--model"));
+    const explode::ModelInfo & info = model.info();
     explode::Options opt;
     opt.stems = split_list(a.get("--stems"));
     opt.passes = a.flag("--augment") ? explode::kAugmentPasses : 1;
     if (a.opts.count("--passes")) opt.passes = parse_passes(to_number(a.get("--passes"), "--passes"));
-    if (a.opts.count("--chunk")) opt.chunk_seconds = to_number(a.get("--chunk"), "--chunk");
+    read_chunking(a, opt);
     const backtrack::WavFormat format = parse_format(a.get("--format", "pcm24"));
-    explode::plan_stems(model.info(), opt.stems);  // a bad --stems fails before the audio is read
-
-    int last = -1;
-    backtrack::Progress progress = terminal_progress(last);
-    backtrack::Audio audio = backtrack::load_audio_file(input);
-    explode::Result r = explode::separate(audio, model, opt, progress);
-    if (backtrack::cli::stderr_is_terminal()) std::fprintf(stderr, "\r%-32s\r", "");
+    // Bad options fail before the audio is read.
+    const std::vector<std::string> names = explode::plan_stems(info, opt.stems).outputs;
+    explode::resolve_options(info, opt);
 
     fs::path dir = a.get("--output");
     if (dir.empty()) dir = fs::path(input).parent_path() / (fs::path(input).stem().string() + "-stems");
+
+    int last = -1;
+    backtrack::Progress progress = terminal_progress(last);
+    const explode::Stereo mix = explode::to_stereo_44k(backtrack::load_audio_file(input), progress);
+
     std::error_code ec;
     fs::create_directories(dir, ec);
     if (ec) throw BadInput("cannot create " + dir.string() + ": " + ec.message());
-    for (size_t i = 0; i < r.names.size(); i++)
-        backtrack::cli::write_file((dir / (r.names[i] + ".wav")).string(), backtrack::encode_wav(r.stems[i], format));
+    StemFiles files(dir, names, mix.frames(), format);
+    std::vector<uint8_t> bytes;
+    const explode::Summary r = explode::separate_stream(
+        mix, model, opt,
+        [&](size_t, size_t count, const std::vector<std::vector<float>> & stems) {
+            for (size_t o = 0; o < stems.size(); o++) {
+                bytes.clear();
+                explode::wav_append(bytes, stems[o].data(), 2 * count, format);
+                files.write(o, bytes);
+            }
+        },
+        progress);
+    files.finish();
+    if (backtrack::cli::stderr_is_terminal()) std::fprintf(stderr, "\r%-32s\r", "");
 
     const std::string json_out = a.get("--json");
     if (!json_out.empty()) {
-        json meta = result_meta(r);
+        json meta = result_meta(r, format);
         meta["stems"] = r.names;
         const std::string body = meta.dump(2);
         if (json_out == "-") std::cout << body << "\n";
         else backtrack::cli::write_file(json_out, std::vector<uint8_t>(body.begin(), body.end()));
     }
-    std::string names;
-    for (const auto & n : r.names) names += (names.empty() ? "" : ", ") + n;
-    std::fprintf(stderr, "%zu stems (%s) from %.1f s in %d chunks, %d pass%s (model %s%s)\nwrote %s\n", r.names.size(), names.c_str(),
-                 r.seconds, r.chunks, r.passes, r.passes == 1 ? "" : "es", r.model.c_str(), r.placeholder ? ", placeholder" : "",
-                 dir.string().c_str());
+    std::string list;
+    for (const auto & n : r.names) list += (list.empty() ? "" : ", ") + n;
+    std::fprintf(stderr, "%zu stems (%s) from %.1f s in %d chunks, %d pass%s on %d thread%s (model %s, %s)\nwrote %s\n",
+                 r.names.size(), list.c_str(), r.seconds, r.chunks, r.passes, r.passes == 1 ? "" : "es", r.threads,
+                 r.threads == 1 ? "" : "s", r.model.c_str(), r.placeholder ? "built in" : "GGUF", dir.string().c_str());
+    if (r.passes_computed != r.passes)
+        std::fprintf(stderr, "note: the model ignores polarity and channel order, so %d passes give the same stems as one; "
+                             "one was computed\n", r.passes);
+
+    const std::vector<std::string> clipped = clipped_stems(r, format);
+    if (!clipped.empty()) {
+        float peak = 0;
+        std::string which;
+        for (const auto & n : clipped) {
+            which += (which.empty() ? "" : ", ") + n;
+            peak = std::max(peak, r.peaks[size_t(std::find(r.names.begin(), r.names.end(), n) - r.names.begin())]);
+        }
+        std::fprintf(stderr, "warning: %s go%s past full scale (peak %+.1f dBFS) and %s clips %s, so the stems no longer sum "
+                             "exactly to the mix; use --format float32 to keep them exact\n",
+                     which.c_str(), clipped.size() == 1 ? "es" : "", 20.0 * std::log10(double(peak)),
+                     format_name(format), clipped.size() == 1 ? "it" : "them");
+    }
+    // Stems an earlier run left in the folder are not part of this result.
+    std::vector<std::string> known = info.stems;
+    known.insert(known.end(), info.on_request_stems.begin(), info.on_request_stems.end());
+    known.push_back("other");
+    std::string stale;
+    for (const std::string & n : known) {
+        if (std::find(r.names.begin(), r.names.end(), n) != r.names.end() || stale.find(" " + n + ".wav") != std::string::npos) continue;
+        if (fs::exists(dir / (n + ".wav"), ec)) stale += " " + n + ".wav";
+    }
+    if (!stale.empty())
+        std::fprintf(stderr, "note: %s also holds%s from an earlier run; they are not part of these stems\n", dir.string().c_str(),
+                     stale.c_str());
     return 0;
 }
 
@@ -183,10 +323,42 @@ int cmd_models(const Args & a) {
     return 0;
 }
 
+// V8's longest string (2^29 - 24 characters): a browser's res.json() fails on a longer response.
+constexpr double kBrowserMaxChars = 536870888.0;
+
+// Base64 text built in pieces: whole 3-byte groups are encoded as they come.
+class Base64Writer {
+public:
+    void reserve(size_t bytes) { text_.reserve((bytes + 2) / 3 * 4); }
+    void add(const std::vector<uint8_t> & b) {
+        size_t i = 0;
+        while (pending_.size() % 3 && i < b.size()) pending_.push_back(b[i++]);
+        if (pending_.size() == 3) {
+            text_ += backtrack::base64_encode(pending_);
+            pending_.clear();
+        }
+        const size_t whole = (b.size() - i) / 3 * 3;
+        if (whole) text_ += backtrack::base64_encode(b.data() + i, whole);
+        pending_.insert(pending_.end(), b.begin() + std::ptrdiff_t(i + whole), b.end());
+    }
+    std::string finish() {
+        if (!pending_.empty()) text_ += backtrack::base64_encode(pending_);
+        pending_.clear();
+        return std::move(text_);
+    }
+
+private:
+    std::string text_;
+    std::vector<uint8_t> pending_;
+};
+
 int cmd_serve(const Args & a, bool open_page = false) {
     auto registry = std::make_shared<explode::Registry>();
     const std::string default_model = a.get("--model");
     registry->get(default_model);  // fail fast on a bad --model
+    explode::Options defaults;     // --chunk, --overlap, --threads for every job
+    read_chunking(a, defaults);
+    explode::resolve_options(registry->get(default_model).info(), defaults);
 
     backtrack::http::ServerOptions so;
     so.host = a.get("--host", "127.0.0.1");
@@ -220,6 +392,14 @@ int cmd_serve(const Args & a, bool open_page = false) {
         json models = json::array();
         for (const auto & m : registry->models()) models.push_back(model_json(m->info()));
         const explode::ModelInfo & def = registry->get(default_model).info();
+        // The response carries every stem as base64 WAV in one JSON text, which a browser's
+        // res.json() cannot hold past about 2^29 characters (V8's string limit).
+        json per_second = json::object(), hint = json::object();
+        for (const auto & [name, bytes] : {std::pair<const char *, int>{"pcm16", 2}, {"pcm24", 3}, {"float32", 4}}) {
+            const double chars = std::ceil(explode::kSampleRate * 2.0 * bytes / 3.0) * 4.0;  // base64 per stem-second
+            per_second[name] = chars;
+            hint[name] = std::floor(kBrowserMaxChars / (chars * double(std::max<size_t>(1, def.stems.size()))));
+        }
         return json{{"name", explode::kAppName},
                     {"app", "explode"},
                     {"version", backtrack::version()},
@@ -233,14 +413,19 @@ int cmd_serve(const Args & a, bool open_page = false) {
                     {"augment", true},
                     {"max_passes", 4},
                     {"formats", {"pcm16", "pcm24", "float32"}},
+                    {"chunk_seconds", {explode::kMinChunkSeconds, explode::kMaxChunkSeconds}},
+                    {"response_chars_per_stem_second", per_second},
+                    {"max_response_seconds_hint", hint},
                     {"capabilities", {"SOURCE_SEPARATION", "VOCAL_ISOLATION", "STEM_OUTPUT"}}};
     });
 
-    server.job("/separate", [registry, default_model](const json & body) -> backtrack::http::BridgeServer::Work {
+    server.job("/separate", [registry, default_model, defaults](const json & body) -> backtrack::http::BridgeServer::Work {
         using namespace backtrack::http;
-        std::string audio_b64 = req_string(body, "audio_base64", true);
+        // Read the base64 in place (req_string reports a missing or non-string field).
+        const json * audio_field = field(body, "audio_base64");
+        if (!audio_field || !audio_field->is_string()) req_string(body, "audio_base64", true);
         const explode::Model & model = registry->get(req_string(body, "model", false, default_model));
-        explode::Options opt;
+        explode::Options opt = defaults;
         if (const json * s = field(body, "stems")) {
             if (!s->is_array()) throw BadInput("'stems' must be an array of stem names");
             for (const json & v : *s) {
@@ -250,20 +435,42 @@ int cmd_serve(const Args & a, bool open_page = false) {
         }
         opt.passes = req_bool(body, "augment", false) ? explode::kAugmentPasses : 1;
         if (field(body, "passes")) opt.passes = parse_passes(req_number(body, "passes", 1));
+        if (field(body, "chunk")) opt.chunk_seconds = positive_seconds(req_number(body, "chunk", 0), "'chunk'");
+        if (field(body, "overlap")) opt.overlap_seconds = positive_seconds(req_number(body, "overlap", 0), "'overlap'");
         const backtrack::WavFormat format = parse_format(req_string(body, "format", false, "pcm16"));
-        explode::plan_stems(model.info(), opt.stems);  // 400 before queueing
-        std::vector<uint8_t> bytes = backtrack::base64_decode(audio_b64);
+        const size_t outputs = explode::plan_stems(model.info(), opt.stems).outputs.size();  // 400 before queueing
+        explode::resolve_options(model.info(), opt);
+        // Decoded now (a 400 for bad base64), and held instead of the text: 3/4 of its size.
+        std::vector<uint8_t> bytes = backtrack::base64_decode(audio_field->get_ref<const std::string &>());
         if (bytes.empty()) throw BadInput("'audio_base64' is empty");
-        return [&model, opt, format, bytes = std::move(bytes)](JobContext & job) {
+        return [&model, opt, format, outputs, bytes = std::move(bytes)](JobContext & job) mutable {
             job.progress.step("decode", 0.0);
             backtrack::Audio audio = backtrack::decode_audio(bytes.data(), bytes.size());
-            explode::Result r = explode::separate(audio, model, opt, job.progress);
-            json stems = json::object();
-            for (size_t i = 0; i < r.names.size(); i++) {
-                job.progress.step("encode", 0.97 + 0.03 * double(i) / double(r.names.size()));
-                stems[r.names[i]] = backtrack::base64_encode(backtrack::encode_wav(r.stems[i], format));
+            std::vector<uint8_t>().swap(bytes);
+            const explode::Stereo mix = explode::to_stereo_44k(std::move(audio), job.progress);
+            // Each stem goes straight from the pipeline into its base64 WAV, so no stem is
+            // held as samples.
+            std::vector<Base64Writer> wav(outputs);
+            const std::vector<uint8_t> header = explode::wav_header(mix.frames(), format);
+            for (Base64Writer & w : wav) {
+                w.reserve(explode::wav_size(mix.frames(), format));
+                w.add(header);
             }
-            json out = result_meta(r);
+            std::vector<uint8_t> block;
+            const explode::Summary r = explode::separate_stream(
+                mix, model, opt,
+                [&](size_t, size_t count, const std::vector<std::vector<float>> & stems) {
+                    for (size_t o = 0; o < stems.size(); o++) {
+                        block.clear();
+                        explode::wav_append(block, stems[o].data(), 2 * count, format);
+                        wav[o].add(block);
+                    }
+                },
+                job.progress);
+            job.progress.step("encode", 0.97);
+            json out = result_meta(r, format);
+            json stems = json::object();
+            for (size_t i = 0; i < r.names.size(); i++) stems[r.names[i]] = wav[i].finish();
             out["stems"] = std::move(stems);
             return out;
         };
