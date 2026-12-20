@@ -3,6 +3,7 @@ build-*/
 .cache/
 *.gguf
 !/weights/*.gguf
+!/fuzz/corpus/gguf-model/*.gguf
 /models/
 compile_commands.json
 .vscode/
