@@ -894,10 +894,14 @@
         if (!r || typeof r.stems !== 'object') throw Object.assign(new Error('the answer had no stems'), { status: -1 });
         setProgress(1, 'DECODING STEMS');
         await showStems(r, base);
-        const names = Object.keys(r.stems || {});
+        const names = Array.isArray(r.names) ? r.names : Object.keys(r.stems || {});
         const len = r.seconds || 0;
+        // "instrumental" without "vocals", or "other" alone, leaves the vocals (or more) out.
+        const sums = !(names.includes('instrumental') && !names.includes('vocals')) &&
+                     !(names.length === 1 && names[0] === 'other');
         $('ex-file-line').textContent = f.name + ' / ' + Math.floor(len / 60) + ':' + pad(len % 60) + ' / 44.1k stereo';
-        $('ex-file-sub').textContent = names.length + ' stems. sums back to the mix.';
+        $('ex-file-sub').textContent = names.length + (names.length === 1 ? ' stem. ' : ' stems. ') +
+                                       (sums ? 'sums back to the mix.' : 'the rest of the mix is left out.');
         showDone(names.length + ' stems from ' + f.name + ' in ' + ((performance.now() - startedAt) / 1000).toFixed(1) + ' s' +
                  (r.passes > 1 ? ', ' + r.passes + ' passes averaged' : '') + '. Play them, mute or solo, and save.');
       } catch (e) {
