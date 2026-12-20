@@ -4,7 +4,7 @@ Deck's metrics test, so the two definitions stay equal), and the manifest reader
 
     python3 -m training.check_chords
 
-Needs NumPy and PyTorch (training.datasets imports the model); a fraction of a second. Fails loudly
+Python standard library only (no NumPy or PyTorch needed); a fraction of a second. Fails loudly
 (AssertionError, non-zero exit).
 """
 
