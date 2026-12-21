@@ -132,6 +132,11 @@ struct Stereo {
     size_t frames() const { return l.size(); }
 };
 Stereo to_stereo_44k(backtrack::Audio audio, const backtrack::Progress & progress = {});
+// The same straight from the encoded bytes or a file: each decoded block is folded to stereo as
+// it comes, so the song never exists interleaved (one copy of it in memory, not two).
+Stereo decode_stereo_44k(const uint8_t * data, size_t size, double max_seconds,
+                         const backtrack::Progress & progress = {});
+Stereo load_stereo_44k(const std::string & path, double max_seconds, const backtrack::Progress & progress = {});
 
 // The chunks a song of `frames` samples is cut into: `chunk` samples each (the whole song when
 // shorter), overlapping by at least `overlap`, spread evenly so the first starts at 0 and the

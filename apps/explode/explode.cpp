@@ -271,49 +271,97 @@ bool downmix_gains(int channels, std::vector<float> & gl, std::vector<float> & g
 
 } // namespace
 
+namespace {
+
+// Folds interleaved audio of any channel count to stereo as it arrives (mono to both sides, 3-8
+// channels by a standard downmix, unknown layouts even channels left and odd right), then
+// resamples to 44.1 kHz. Used whole (to_stereo_44k) or block by block from the decoder
+// (decode_stereo_44k, load_stereo_44k), so the song need not exist interleaved first.
+class StereoFold final : public backtrack::AudioSink {
+public:
+    void start(int channels, int sample_rate, uint64_t expected_frames) override {
+        c_ = channels;
+        rate_ = sample_rate;
+        if (c_ < 1) throw BadInput("the audio is empty");
+        if (c_ > 2 && !downmix_gains(c_, gl_, gr_)) {
+            gl_.assign(size_t(c_), 0.f);
+            gr_.assign(size_t(c_), 0.f);
+            const int nl = (c_ + 1) / 2, nr = c_ / 2;
+            for (int ch = 0; ch < c_; ch++) (ch % 2 ? gr_ : gl_)[size_t(ch)] = 1.f / float(ch % 2 ? nr : nl);
+        }
+        // One block past the hint: the decoder's last read asks for a whole block.
+        const size_t reserve = size_t(expected_frames) + (size_t(1) << 16);
+        s_.l.reserve(reserve);
+        s_.r.reserve(reserve);
+    }
+    void block(const float * x, size_t n) override {
+        const size_t at = s_.l.size();
+        s_.l.resize(at + n);
+        s_.r.resize(at + n);
+        float * l = s_.l.data() + at, * r = s_.r.data() + at;
+        if (c_ == 1) {
+            for (size_t i = 0; i < n; i++) l[i] = r[i] = x[i];
+        } else if (c_ == 2) {
+            for (size_t i = 0; i < n; i++) {
+                l[i] = x[2 * i];
+                r[i] = x[2 * i + 1];
+            }
+        } else {
+            const size_t c = size_t(c_);
+            for (size_t i = 0; i < n; i++) {
+                float a = 0, b = 0;
+                for (size_t ch = 0; ch < c; ch++) {
+                    const float v = x[i * c + ch];
+                    a += gl_[ch] * v;
+                    b += gr_[ch] * v;
+                }
+                l[i] = a;
+                r[i] = b;
+            }
+        }
+    }
+    Stereo finish(const Progress & progress) {
+        if (s_.l.empty()) throw BadInput("the audio is empty");
+        if (rate_ != kSampleRate) {
+            progress.step("resample", 0.02);
+            s_.l = backtrack::resample(s_.l, rate_, kSampleRate, progress);
+            s_.r = backtrack::resample(s_.r, rate_, kSampleRate, progress);
+        } else if (s_.l.capacity() > s_.l.size() + (size_t(1) << 20) && s_.l.capacity() > 2 * s_.l.size()) {
+            s_.l.shrink_to_fit();  // the decoder's hint was far too big
+            s_.r.shrink_to_fit();
+        }
+        if (s_.l.empty()) throw BadInput("the audio is too short: less than one sample at 44.1 kHz");
+        return std::move(s_);
+    }
+
+private:
+    int c_ = 0, rate_ = 0;
+    std::vector<float> gl_, gr_;
+    Stereo s_;
+};
+
+} // namespace
+
 Stereo to_stereo_44k(Audio a, const Progress & progress) {
     const size_t n = a.frames();
     if (a.channels < 1 || !n) throw BadInput("the audio is empty");
-    Stereo s;
-    s.l.resize(n);
-    s.r.resize(n);
-    const int c = a.channels;
-    const float * x = a.samples.data();
-    std::vector<float> gl, gr;
-    if (c == 1) {
-        for (size_t i = 0; i < n; i++) s.l[i] = s.r[i] = x[i];
-    } else if (c == 2) {
-        for (size_t i = 0; i < n; i++) {
-            s.l[i] = x[2 * i];
-            s.r[i] = x[2 * i + 1];
-        }
-    } else {
-        if (!downmix_gains(c, gl, gr)) {  // an unknown layout: even channels left, odd right, averaged
-            gl.assign(size_t(c), 0.f);
-            gr.assign(size_t(c), 0.f);
-            const int nl = (c + 1) / 2, nr = c / 2;
-            for (int ch = 0; ch < c; ch++) (ch % 2 ? gr : gl)[size_t(ch)] = 1.f / float(ch % 2 ? nr : nl);
-        }
-        for (size_t i = 0; i < n; i++) {
-            float l = 0, r = 0;
-            for (int ch = 0; ch < c; ch++) {
-                const float v = x[i * size_t(c) + size_t(ch)];
-                l += gl[size_t(ch)] * v;
-                r += gr[size_t(ch)] * v;
-            }
-            s.l[i] = l;
-            s.r[i] = r;
-        }
-    }
-    const int rate = a.sample_rate;
+    StereoFold fold;
+    fold.start(a.channels, a.sample_rate, n);
+    fold.block(a.samples.data(), n);
     a = Audio();  // the input is read: free it before resampling
-    if (rate != kSampleRate) {
-        progress.step("resample", 0.02);
-        s.l = backtrack::resample(s.l, rate, kSampleRate, progress);
-        s.r = backtrack::resample(s.r, rate, kSampleRate, progress);
-    }
-    if (s.l.empty()) throw BadInput("the audio is too short: less than one sample at 44.1 kHz");
-    return s;
+    return fold.finish(progress);
+}
+
+Stereo decode_stereo_44k(const uint8_t * data, size_t size, double max_seconds, const Progress & progress) {
+    StereoFold fold;
+    backtrack::decode_audio(data, size, fold, max_seconds);
+    return fold.finish(progress);
+}
+
+Stereo load_stereo_44k(const std::string & path, double max_seconds, const Progress & progress) {
+    StereoFold fold;
+    backtrack::load_audio_file(path, fold, max_seconds);
+    return fold.finish(progress);
 }
 
 std::vector<Chunk> chunk_layout(size_t n, size_t chunk, size_t overlap) {
@@ -471,7 +519,15 @@ Summary run_pipeline(const Stereo & mix, const Model & model, const Options & op
     // leave each chunk's stems (interleaved, averaged over the passes) in `done`.
     std::mutex mu;
     std::condition_variable cv;
+    // done[c]: chunk c's result. The worker that takes chunk c asks this thread (the writer) for
+    // it and waits; the writer allocates it, zeroed, the worker fills it, and the writer frees it
+    // once written. Allocated and freed on one thread, its memory is reused at once by any
+    // allocator, and it exists only while it is needed. When the workers allocated results that
+    // the writer freed, an allocator that keeps freed blocks for the thread that freed them (as
+    // macOS's appears to) never gave that memory back to the workers, and the footprint grew with
+    // the number of chunks; allocating ahead instead left a result idle until a worker was free.
     std::vector<std::vector<std::vector<float>>> done(nc);
+    std::vector<size_t> requests;  // chunks whose worker waits for its result
     std::vector<char> ready(nc, 0);
     std::vector<int> passes_done(nc, 0);
     size_t next = 0, consumed = 0, units = 0;
@@ -481,10 +537,24 @@ Summary run_pipeline(const Stereo & mix, const Model & model, const Options & op
     Progress worker_progress;
     worker_progress.cancelled = [&abort] { return abort.load(); };
 
-    auto separate_chunk = [&](size_t c) {
+    auto make_result = [&](size_t c) {
+        return std::vector<std::vector<float>>(no, std::vector<float>(2 * (chunks[c].end - chunks[c].start), 0.f));
+    };
+    // The writer allocates the results the workers ask for (called with `mu` held).
+    auto serve = [&](std::unique_lock<std::mutex> & lock) {
+        while (!requests.empty()) {
+            const size_t k = requests.back();
+            requests.pop_back();
+            lock.unlock();
+            std::vector<std::vector<float>> fresh = make_result(k);
+            lock.lock();
+            done[k] = std::move(fresh);
+            cv.notify_all();
+        }
+    };
+    auto separate_chunk = [&](size_t c, std::vector<std::vector<float>> & y) {
         const Chunk ch = chunks[c];
         const size_t len = ch.end - ch.start;
-        std::vector<std::vector<float>> y(no, std::vector<float>(2 * len, 0.f));
         std::vector<float> l(len), r(len);
         std::vector<std::vector<float>> yl, yr;
         for (int p = 0; p < passes; p++) {
@@ -510,19 +580,24 @@ Summary run_pipeline(const Stereo & mix, const Model & model, const Options & op
             passes_done[c]++;
             units++;
         }
-        return y;
     };
     auto worker = [&] {
         while (true) {
             size_t c;
+            std::vector<std::vector<float>> y;
             {
                 std::unique_lock<std::mutex> lock(mu);
                 cv.wait(lock, [&] { return abort.load() || next >= nc || next < consumed + window; });
                 if (abort || next >= nc) return;
                 c = next++;
+                requests.push_back(c);
+                cv.notify_all();
+                cv.wait(lock, [&] { return abort.load() || !done[c].empty(); });
+                if (abort) return;
+                y = std::move(done[c]);
             }
             try {
-                auto y = separate_chunk(c);
+                separate_chunk(c, y);
                 std::lock_guard<std::mutex> lock(mu);
                 done[c] = std::move(y);
                 ready[c] = 1;
@@ -589,7 +664,10 @@ Summary run_pipeline(const Stereo & mix, const Model & model, const Options & op
         {
             std::unique_lock<std::mutex> lock(mu);
             while (!ready[c] && !error) {
+                serve(lock);
+                if (ready[c] || error) break;
                 cv.wait_for(lock, std::chrono::milliseconds(50));
+                serve(lock);
                 if (ready[c] || error) break;
                 lock.unlock();
                 report(c);
@@ -597,6 +675,9 @@ Summary run_pipeline(const Stereo & mix, const Model & model, const Options & op
             }
             if (error) std::rethrow_exception(error);
             y = std::move(done[c]);
+        }
+        {
+            std::lock_guard<std::mutex> lock(mu);
             consumed = c + 1;
             cv.notify_all();
         }
@@ -614,7 +695,7 @@ Summary run_pipeline(const Stereo & mix, const Model & model, const Options & op
                 acc[o][2 * (off + i) + 1] += w * y[o][2 * i + 1];
             }
         }
-        y.clear();
+        y.clear();  // freed on the thread that allocated it
         // Everything before the next chunk's start is final.
         const size_t until = c + 1 < nc ? chunks[c + 1].start : n, count = until - base;
         for (size_t o = 0; o < no; o++) {

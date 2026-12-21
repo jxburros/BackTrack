@@ -32,6 +32,19 @@ constexpr double kDefaultMaxSeconds = 3600.0;
 Audio decode_audio(const uint8_t * data, size_t size, double max_seconds = kDefaultMaxSeconds);
 Audio load_audio_file(const std::string & path, double max_seconds = kDefaultMaxSeconds);
 
+// The same, handing the audio over block by block instead of collecting it, for a caller that
+// keeps it in another shape (Explode folds each block to stereo as it comes, so the whole song
+// never exists interleaved). start() comes once, before any block, with the expected frame
+// count (bounded by the input's size, possibly 0 or more than arrives: a hint for reserving).
+// Blocks are interleaved, NaN and infinity already made silence. The checks are the same.
+struct AudioSink {
+    virtual ~AudioSink() = default;
+    virtual void start(int channels, int sample_rate, uint64_t expected_frames) = 0;
+    virtual void block(const float * interleaved, size_t frames) = 0;
+};
+void decode_audio(const uint8_t * data, size_t size, AudioSink & sink, double max_seconds = kDefaultMaxSeconds);
+void load_audio_file(const std::string & path, AudioSink & sink, double max_seconds = kDefaultMaxSeconds);
+
 // Average of all channels. The second form takes the samples over (no
 // copy for mono) and leaves `audio` empty.
 std::vector<float> to_mono(const Audio & audio);

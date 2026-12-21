@@ -5,10 +5,19 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
 #include <numeric>
+
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__)
+#define BACKTRACK_MAP_FILES 1
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #define DR_WAV_IMPLEMENTATION
 #define DR_WAV_NO_STDIO
@@ -54,45 +63,64 @@ uint64_t frame_limit(double max_seconds, int rate) {
     return uint64_t(std::min(max_seconds, 1e7) * rate);
 }
 
-// Decodes block by block into a.samples, up to `limit` frames: the buffer only grows to what the
-// data actually holds, so a header that overstates the length (an RF64 ds64 chunk, a FLAC
-// STREAMINFO or an MP3 Xing tag can claim anything) costs nothing. `hint` is the expected frame
-// count, already bounded by the input's size, to reserve once. Throws when there is more than
-// `limit` frames of audio.
-template <class Read> void read_blocks(Audio & a, uint64_t hint, uint64_t limit, double max_seconds, Read read) {
-    const size_t ch = size_t(a.channels);
+// Decodes block by block into the sink, up to `limit` frames: nothing is sized from what a header
+// claims (an RF64 ds64 chunk, a FLAC STREAMINFO or an MP3 Xing tag can claim anything), only
+// `hint`, the expected frame count already bounded by the input's size, which the sink may
+// reserve once. NaN and infinity (a float WAV can carry them) become silence: downstream one
+// would spread through the resampler and the front end, and writing it as PCM converts NaN to
+// an integer (undefined). Returns the frames read; throws when there is more than `limit`.
+template <class Read>
+uint64_t read_blocks(AudioSink & sink, int channels, int rate, uint64_t hint, uint64_t limit, double max_seconds, Read read) {
+    const size_t ch = size_t(channels);
     constexpr uint64_t kBlock = 1 << 16;
-    std::vector<float> & s = a.samples;
-    // One block past the hint: the last read asks for a whole block, and a vector reserved to
-    // the hint exactly would reallocate there, doubling and copying the whole song.
-    s.reserve(size_t(std::min(hint + kBlock, limit + 1)) * ch);
+    sink.start(channels, rate, std::min(hint, limit + 1));
+    std::vector<float> buf(size_t(kBlock) * ch);
     uint64_t total = 0;
     for (;;) {
         const uint64_t want = std::min(kBlock, limit + 1 - total);
         if (want == 0) break;
-        s.resize(size_t(total + want) * ch);
-        const uint64_t got = std::min<uint64_t>(want, read(want, s.data() + total * ch));
-        total += got;
-        s.resize(size_t(total) * ch);
+        const uint64_t got = std::min<uint64_t>(want, read(want, buf.data()));
+        if (got) {
+            if (total + got > limit) throw BadInput(too_long(max_seconds));
+            for (size_t i = 0, k = size_t(got) * ch; i < k; i++)
+                if (!std::isfinite(buf[i])) buf[i] = 0.0f;
+            sink.block(buf.data(), size_t(got));
+            total += got;
+        }
         if (got < want) break;
     }
     if (total > limit) throw BadInput(too_long(max_seconds));
-    if (s.capacity() > 2 * s.size() + (size_t(1) << 20)) s.shrink_to_fit();  // the hint was far too big
+    return total;
 }
+
+// Collects the blocks into an Audio, reserving the expected length plus one block (the last
+// read asks for a whole block) so the buffer is not reallocated as it fills.
+struct Collect final : AudioSink {
+    Audio & a;
+    explicit Collect(Audio & out) : a(out) {}
+    void start(int channels, int sample_rate, uint64_t expected_frames) override {
+        a.channels = channels;
+        a.sample_rate = sample_rate;
+        a.samples.reserve(size_t(expected_frames + (1 << 16)) * size_t(channels));
+    }
+    void block(const float * interleaved, size_t frames) override {
+        a.samples.insert(a.samples.end(), interleaved, interleaved + frames * size_t(a.channels));
+    }
+};
 
 } // namespace
 
-Audio decode_audio(const uint8_t * data, size_t size, double max_seconds) {
+void decode_audio(const uint8_t * data, size_t size, AudioSink & sink, double max_seconds) {
     if (!data || size < 4) throw BadInput("the audio is empty");
-    Audio a;
+    uint64_t total = 0;
+    int rate = 0;
     if (starts_with(data, size, "RIFF") || starts_with(data, size, "RF64") || starts_with(data, size, "riff")) {
         drwav wav;
         if (!drwav_init_memory(&wav, data, size, nullptr)) throw BadInput("unreadable WAV file");
         try {
             check_rate(long(wav.sampleRate), long(wav.channels), 64);
-            a.sample_rate = int(wav.sampleRate);
-            a.channels = int(wav.channels);
-            const uint64_t limit = frame_limit(max_seconds, a.sample_rate);
+            rate = int(wav.sampleRate);
+            const uint64_t limit = frame_limit(max_seconds, rate);
             // The frames the data chunk can hold, from the bytes actually present (at the
             // format's bits per sample; ADPCM's 4 bits included): the header's own count can
             // be anything.
@@ -101,8 +129,8 @@ Audio decode_audio(const uint8_t * data, size_t size, double max_seconds) {
             const uint64_t bits = std::max<uint64_t>(1, wav.bitsPerSample) * wav.channels;
             const uint64_t frames = std::min<uint64_t>(wav.totalPCMFrameCount, present * 8 / bits);
             if (frames > limit) throw BadInput(too_long(max_seconds));
-            read_blocks(a, frames, limit, max_seconds,
-                        [&](uint64_t n, float * out) { return drwav_read_pcm_frames_f32(&wav, n, out); });
+            total = read_blocks(sink, int(wav.channels), rate, frames, limit, max_seconds,
+                                [&](uint64_t n, float * out) { return drwav_read_pcm_frames_f32(&wav, n, out); });
         } catch (...) {
             drwav_uninit(&wav);
             throw;
@@ -113,14 +141,13 @@ Audio decode_audio(const uint8_t * data, size_t size, double max_seconds) {
         if (!flac) throw BadInput("unreadable FLAC file");
         try {
             check_rate(long(flac->sampleRate), long(flac->channels), 8);
-            a.sample_rate = int(flac->sampleRate);
-            a.channels = int(flac->channels);
-            const uint64_t limit = frame_limit(max_seconds, a.sample_rate);
+            rate = int(flac->sampleRate);
+            const uint64_t limit = frame_limit(max_seconds, rate);
             // STREAMINFO's total (0 when unknown) says how long the file claims to be.
             if (flac->totalPCMFrameCount > limit) throw BadInput(too_long(max_seconds));
             const uint64_t hint = std::min<uint64_t>(flac->totalPCMFrameCount, uint64_t(size) * 4);
-            read_blocks(a, hint, limit, max_seconds,
-                        [&](uint64_t n, float * out) { return drflac_read_pcm_frames_f32(flac, n, out); });
+            total = read_blocks(sink, int(flac->channels), rate, hint, limit, max_seconds,
+                                [&](uint64_t n, float * out) { return drflac_read_pcm_frames_f32(flac, n, out); });
         } catch (...) {
             drflac_close(flac);
             throw;
@@ -132,13 +159,12 @@ Audio decode_audio(const uint8_t * data, size_t size, double max_seconds) {
         if (!drmp3_init_memory(mp3.get(), data, size, nullptr)) throw BadInput("unreadable MP3 file");
         try {
             check_rate(long(mp3->sampleRate), long(mp3->channels), 2);
-            a.sample_rate = int(mp3->sampleRate);
-            a.channels = int(mp3->channels);
-            const uint64_t limit = frame_limit(max_seconds, a.sample_rate);
+            rate = int(mp3->sampleRate);
+            const uint64_t limit = frame_limit(max_seconds, rate);
             // A Xing/Info tag's frame count, if any, is only a hint: it is not checked against the data.
             const uint64_t hint = mp3->totalPCMFrameCount == DRMP3_UINT64_MAX ? 0 : std::min<uint64_t>(mp3->totalPCMFrameCount, uint64_t(size) * 8);
-            read_blocks(a, hint, limit, max_seconds,
-                        [&](uint64_t n, float * out) { return drmp3_read_pcm_frames_f32(mp3.get(), n, out); });
+            total = read_blocks(sink, int(mp3->channels), rate, hint, limit, max_seconds,
+                                [&](uint64_t n, float * out) { return drmp3_read_pcm_frames_f32(mp3.get(), n, out); });
         } catch (...) {
             drmp3_uninit(mp3.get());
             throw;
@@ -147,17 +173,50 @@ Audio decode_audio(const uint8_t * data, size_t size, double max_seconds) {
     } else {
         throw BadInput("unrecognised audio format (expected WAV, FLAC or MP3)");
     }
-    if (a.samples.empty()) throw BadInput("the audio contains no samples");
-    if (a.seconds() < kMinSeconds) throw BadInput("the audio is too short (under 10 ms)");
-    // A float WAV can carry NaN or infinity. Downstream one would spread through the resampler
-    // and the front end (no notes for a whole window), and writing it as PCM converts NaN to an
-    // integer (undefined). They become silence here, for every caller.
-    for (float & s : a.samples)
-        if (!std::isfinite(s)) s = 0.0f;
+    if (total == 0) throw BadInput("the audio contains no samples");
+    if (double(total) / rate < kMinSeconds) throw BadInput("the audio is too short (under 10 ms)");
+}
+
+Audio decode_audio(const uint8_t * data, size_t size, double max_seconds) {
+    Audio a;
+    Collect sink(a);
+    decode_audio(data, size, sink, max_seconds);
+    if (a.samples.capacity() > a.samples.size() + (size_t(1) << 20) && a.samples.capacity() > 2 * a.samples.size())
+        a.samples.shrink_to_fit();  // the hint was far too big
     return a;
 }
 
-Audio load_audio_file(const std::string & path, double max_seconds) {
+void load_audio_file(const std::string & path, AudioSink & sink, double max_seconds) {
+    {
+        std::error_code ec;
+        if (std::filesystem::is_directory(path, ec)) throw BadInput("cannot read " + path + ": it is a folder");
+    }
+#ifdef BACKTRACK_MAP_FILES
+    // A regular file is mapped, not read into memory: its pages are the file's (the system
+    // drops them when it needs to) and go with the mapping, so the encoded song never sits on
+    // the heap beside the decoded one, and no freed copy as long as the file is left behind
+    // (which an allocator that keeps freed blocks, as macOS's does, carries into the peak).
+    {
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) throw BadInput("cannot open " + path);
+        struct stat st {};
+        if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+            void * map = ::mmap(nullptr, size_t(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+            ::close(fd);
+            if (map != MAP_FAILED) {
+                struct Unmap {
+                    void * p;
+                    size_t n;
+                    ~Unmap() { ::munmap(p, n); }
+                } unmap{map, size_t(st.st_size)};
+                decode_audio(static_cast<const uint8_t *>(map), size_t(st.st_size), sink, max_seconds);
+                return;
+            }
+        } else {
+            ::close(fd);
+        }
+    }
+#endif
     std::ifstream f(path, std::ios::binary);
     if (!f) throw BadInput("cannot open " + path);
     f.seekg(0, std::ios::end);
@@ -174,7 +233,16 @@ Audio load_audio_file(const std::string & path, double max_seconds) {
         f.clear();
         bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     }
-    return decode_audio(bytes.data(), bytes.size(), max_seconds);
+    decode_audio(bytes.data(), bytes.size(), sink, max_seconds);
+}
+
+Audio load_audio_file(const std::string & path, double max_seconds) {
+    Audio a;
+    Collect sink(a);
+    load_audio_file(path, sink, max_seconds);
+    if (a.samples.capacity() > a.samples.size() + (size_t(1) << 20) && a.samples.capacity() > 2 * a.samples.size())
+        a.samples.shrink_to_fit();
+    return a;
 }
 
 std::vector<float> to_mono(const Audio & a) {

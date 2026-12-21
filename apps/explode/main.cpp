@@ -249,7 +249,7 @@ int cmd_separate(const Args & a) {
 
     int last = -1;
     backtrack::Progress progress = terminal_progress(last);
-    const explode::Stereo mix = explode::to_stereo_44k(backtrack::load_audio_file(input, max_seconds(a)), progress);
+    const explode::Stereo mix = explode::load_stereo_44k(input, max_seconds(a), progress);
 
     std::error_code ec;
     fs::create_directories(dir, ec);
@@ -460,9 +460,8 @@ int cmd_serve(const Args & a, bool open_page = false) {
         if (bytes.empty()) throw BadInput("'audio_base64' is empty");
         return [&model, opt, format, outputs, limit_seconds, bytes = std::move(bytes)](JobContext & job) mutable {
             job.progress.step("decode", 0.0);
-            backtrack::Audio audio = backtrack::decode_audio(bytes.data(), bytes.size(), limit_seconds);
+            const explode::Stereo mix = explode::decode_stereo_44k(bytes.data(), bytes.size(), limit_seconds, job.progress);
             std::vector<uint8_t>().swap(bytes);
-            const explode::Stereo mix = explode::to_stereo_44k(std::move(audio), job.progress);
             // Each stem goes straight from the pipeline into its base64 WAV, so no stem is
             // held as samples.
             std::vector<Base64Writer> wav(outputs);
