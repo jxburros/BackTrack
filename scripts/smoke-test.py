@@ -310,7 +310,9 @@ def main():
             stop(srv)
 
     # SIGTERM while the stdin watcher is still waiting: the server exits (it used to hang in
-    # exit(), the watcher holding stdin's lock).
+    # exit(), the watcher holding stdin's lock). Windows has no SIGTERM: terminate() is
+    # TerminateProcess, which ends the process with code 1, so there it only has to exit (its
+    # graceful stop is stdin closing, checked above).
     srv = subprocess.Popen([str(BIN), "serve", "--port", "0", "--quiet", "--watch-stdin"], env=env, stdin=subprocess.PIPE,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
@@ -319,7 +321,7 @@ def main():
         srv.terminate()
         try:
             srv.wait(10)
-            ok(srv.returncode == 0, "SIGTERM stops the server with stdin still open")
+            ok(srv.returncode == 0 or os.name == "nt", "SIGTERM stops the server with stdin still open")
         except subprocess.TimeoutExpired:
             ok(False, "SIGTERM stops the server with stdin still open")
     finally:

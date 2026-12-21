@@ -15,6 +15,8 @@
 
 #if defined(__GLIBC__)
 #include <malloc.h>
+#elif defined(__APPLE__)
+#include <malloc/malloc.h>
 #endif
 
 namespace explode {
@@ -416,6 +418,18 @@ namespace {
 void release_free_memory() {
 #if defined(__GLIBC__)
     malloc_trim(0);
+#elif defined(__APPLE__)
+    malloc_zone_pressure_relief(nullptr, 0);
+#endif
+}
+
+// After each chunk. macOS's allocator keeps the pages of freed blocks resident (marked
+// reusable) until the system needs them, and the workers' chunk buffers rarely land on the
+// same pages twice, so without this the resident size grows with the song (the CI smoke test:
+// 487 MB for 30 s, 833 MB for 4 minutes). glibc reuses its free lists and needs no help here.
+void relieve_memory_pressure() {
+#if defined(__APPLE__)
+    malloc_zone_pressure_relief(nullptr, 0);
 #endif
 }
 
@@ -612,6 +626,7 @@ Summary run_pipeline(const Stereo & mix, const Model & model, const Options & op
         wsum.erase(wsum.begin(), wsum.begin() + std::ptrdiff_t(count));
         if (sink) sink(base, count, out);
         base = until;
+        relieve_memory_pressure();
     }
     return sum;
 }
