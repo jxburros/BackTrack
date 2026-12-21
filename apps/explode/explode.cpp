@@ -423,10 +423,11 @@ void release_free_memory() {
 #endif
 }
 
-// After each chunk. macOS's allocator keeps the pages of freed blocks resident (marked
-// reusable) until the system needs them, and the workers' chunk buffers rarely land on the
-// same pages twice, so without this the resident size grows with the song (the CI smoke test:
-// 487 MB for 30 s, 833 MB for 4 minutes). glibc reuses its free lists and needs no help here.
+// Before the chunks start, and after each one. macOS's allocator keeps the pages of freed
+// blocks resident (marked reusable) until the system needs them. Freed just before the workers
+// start are the file's bytes and the interleaved decoded samples, both as long as the song, so
+// without this the peak grew with the song (the CI smoke test: 467 MB for 30 s, 834 MB for 4
+// minutes). glibc returns large blocks at once and needs no help here.
 void relieve_memory_pressure() {
 #if defined(__APPLE__)
     malloc_zone_pressure_relief(nullptr, 0);
@@ -635,6 +636,7 @@ Summary run_pipeline(const Stereo & mix, const Model & model, const Options & op
 
 Summary separate_stream(const Stereo & mix, const Model & model, const Options & opt, const StemSink & sink,
                         const Progress & progress) {
+    relieve_memory_pressure();  // what decoding the song freed, before the workers allocate
     try {
         Summary sum = run_pipeline(mix, model, opt, sink, progress);
         release_free_memory();
