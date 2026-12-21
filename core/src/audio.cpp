@@ -63,7 +63,9 @@ template <class Read> void read_blocks(Audio & a, uint64_t hint, uint64_t limit,
     const size_t ch = size_t(a.channels);
     constexpr uint64_t kBlock = 1 << 16;
     std::vector<float> & s = a.samples;
-    s.reserve(size_t(std::min(hint, limit + 1)) * ch);
+    // One block past the hint: the last read asks for a whole block, and a vector reserved to
+    // the hint exactly would reallocate there, doubling and copying the whole song.
+    s.reserve(size_t(std::min(hint + kBlock, limit + 1)) * ch);
     uint64_t total = 0;
     for (;;) {
         const uint64_t want = std::min(kBlock, limit + 1 - total);
