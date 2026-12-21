@@ -12,6 +12,19 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 option(BUILD_SHARED_LIBS "Build shared dependencies" OFF)
 option(BACKTRACK_BUILD_TESTS "Build the core unit tests" ON)
+option(BACKTRACK_FUZZ "Build the libFuzzer harnesses in fuzz/ (Clang; instruments every target)" OFF)
+
+# Fuzzing (fuzz/README.md): every target, ggml included, is built with
+# coverage instrumentation and AddressSanitizer + UndefinedBehaviorSanitizer,
+# so the harnesses see into the code they drive. Set before any target exists.
+if(BACKTRACK_FUZZ)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "BACKTRACK_FUZZ needs Clang (libFuzzer): -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++")
+    endif()
+    add_compile_options(-fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined
+                        -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=address,undefined)
+endif()
 
 if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release)
@@ -83,7 +96,59 @@ endif()
 string(SUBSTRING "${BACKTRACK_GGML_COMMIT}" 0 9 BACKTRACK_GGML_SHORT)
 message(STATUS "backtrack: ggml ${BACKTRACK_GGML_SHORT} from ${BACKTRACK_GGML_SRC}")
 
+# ggml reports (and compiles in) `git rev-parse --short HEAD` of its source tree. The vendored
+# tree has no .git, so git would answer with BackTrack's own commit: give ggml a stand-in for
+# git that answers with the pinned commit instead (and "clean" for its dirty check).
+set(BACKTRACK_GGML_GIT_SHIM ${CMAKE_BINARY_DIR}/ggml-commit.cmake)
+file(WRITE ${BACKTRACK_GGML_GIT_SHIM}
+    "# Stands in for git while ggml is configured (see CMakeLists.txt).\n"
+    "if(CMAKE_ARGV3 STREQUAL \"rev-parse\")\n"
+    "  execute_process(COMMAND \"\${CMAKE_COMMAND}\" -E echo ${BACKTRACK_GGML_SHORT})\n"
+    "endif()\n")
+set(GIT_EXE "${CMAKE_COMMAND};-P;${BACKTRACK_GGML_GIT_SHIM}" CACHE INTERNAL "git as ggml sees it: the pinned commit" FORCE)
+
 add_subdirectory(${BACKTRACK_GGML_SRC} ${CMAKE_BINARY_DIR}/ggml)
+# Fuzzing: two of Clang's checks are off in ggml's own code (fuzz/README.md, "Not reported").
+# function: the CPU backend calls its fp32-to-fp16 converters through void * function pointers
+# (ggml-cpu.c, from_float), on every model run, whatever the input. enum: the GGUF reader loads
+# a file's type number into its gguf_type enum before checking it (gguf.cpp), and refuses the
+# file when it is out of range. Both are upstream code; BackTrack's own code keeps every check.
+if(BACKTRACK_FUZZ)
+    foreach(target ggml-base ggml-cpu)
+        if(TARGET ${target})
+            target_compile_options(${target} PRIVATE -fno-sanitize=function,enum)
+        endif()
+    endforeach()
+endif()
+
+# The instruction sets the ggml CPU backend is compiled to require on x86 (GGML_NATIVE builds
+# for this machine, GGML_BACKEND_DL picks a variant at run time: then nothing). The apps check
+# for them at startup (apps/common/cli.h, require_cpu_features) instead of crashing with an
+# illegal instruction on an older CPU.
+set(BACKTRACK_CPU_NEEDS "")
+if (NOT EMSCRIPTEN AND NOT GGML_NATIVE AND NOT GGML_BACKEND_DL AND
+    CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|X86_64|AMD64|amd64|x64|i[3-6]86|x86)$")
+    foreach(feature SSE42 AVX AVX2 FMA F16C BMI2)
+        if (GGML_${feature})
+            list(APPEND BACKTRACK_CPU_NEEDS BACKTRACK_NEEDS_${feature})
+        endif()
+    endforeach()
+    if (MSVC AND GGML_AVX2)
+        list(APPEND BACKTRACK_CPU_NEEDS BACKTRACK_NEEDS_FMA BACKTRACK_NEEDS_F16C)  # implied by /arch:AVX2
+    endif()
+    if (GGML_AVX512)
+        list(APPEND BACKTRACK_CPU_NEEDS BACKTRACK_NEEDS_AVX512F)
+    endif()
+    list(REMOVE_DUPLICATES BACKTRACK_CPU_NEEDS)
+endif()
+message(STATUS "backtrack: CPU check at startup: ${BACKTRACK_CPU_NEEDS}")
+
+# Warnings for BackTrack's own code (not ggml or third_party).
+if (MSVC)
+    set(BACKTRACK_WARNINGS /W3)
+else()
+    set(BACKTRACK_WARNINGS -Wall -Wextra)
+endif()
 
 if (MSVC)
     add_compile_options(/utf-8 /bigobj)
@@ -107,6 +172,7 @@ add_library(backtrack-core STATIC
 )
 target_include_directories(backtrack-core PUBLIC core/include PRIVATE third_party/dr_libs)
 target_compile_definitions(backtrack-core PUBLIC BACKTRACK_VERSION="${APP_RELEASE_VERSION}")
+target_compile_options(backtrack-core PRIVATE ${BACKTRACK_WARNINGS})
 target_link_libraries(backtrack-core PUBLIC ggml)
 
 if (EMSCRIPTEN)
@@ -151,6 +217,7 @@ endif()
 add_library(backtrack-server STATIC server/src/server.cpp)
 target_include_directories(backtrack-server PUBLIC server/include)
 target_link_libraries(backtrack-server PUBLIC backtrack-core backtrack-json PRIVATE backtrack-httplib)
+target_compile_options(backtrack-server PRIVATE ${BACKTRACK_WARNINGS})
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedPage.cmake)
 backtrack_embed_page(${CMAKE_CURRENT_SOURCE_DIR}/ui ${CMAKE_BINARY_DIR}/generated/backtrack_page.h)
@@ -167,6 +234,8 @@ add_executable(backtrack-surveil
     apps/surveil/surveil.cpp
 )
 target_include_directories(backtrack-surveil PRIVATE apps/common)
+target_compile_definitions(backtrack-surveil PRIVATE ${BACKTRACK_CPU_NEEDS})
+target_compile_options(backtrack-surveil PRIVATE ${BACKTRACK_WARNINGS})
 target_link_libraries(backtrack-surveil PRIVATE backtrack-core backtrack-server backtrack-ui backtrack-json)
 if (WIN32)
     target_link_libraries(backtrack-surveil PRIVATE shell32)  # ShellExecuteA: open the page on double-click
@@ -177,6 +246,8 @@ add_executable(backtrack-explode
     apps/explode/explode.cpp
 )
 target_include_directories(backtrack-explode PRIVATE apps/common)
+target_compile_definitions(backtrack-explode PRIVATE ${BACKTRACK_CPU_NEEDS})
+target_compile_options(backtrack-explode PRIVATE ${BACKTRACK_WARNINGS})
 target_link_libraries(backtrack-explode PRIVATE backtrack-core backtrack-server backtrack-ui backtrack-json)
 if (WIN32)
     target_link_libraries(backtrack-explode PRIVATE shell32)
@@ -186,12 +257,36 @@ if (BACKTRACK_BUILD_TESTS)
     enable_testing()
     add_executable(backtrack-tests tests/core_tests.cpp apps/surveil/model.cpp apps/surveil/notes.cpp apps/surveil/surveil.cpp
                                    apps/explode/explode.cpp)
-    target_include_directories(backtrack-tests PRIVATE apps/surveil apps/explode)
+    target_include_directories(backtrack-tests PRIVATE apps/surveil apps/explode apps/common)
+    target_compile_options(backtrack-tests PRIVATE ${BACKTRACK_WARNINGS})
     target_link_libraries(backtrack-tests PRIVATE backtrack-core backtrack-json)
     add_test(NAME backtrack-tests COMMAND backtrack-tests)
     # ui/ carries copies of the design kit (design/AGENT-SPEC.md, section 9); keep them identical.
     foreach(kit backtrack.css waveform.js)
         add_test(NAME ui-matches-design-${kit}
                  COMMAND ${CMAKE_COMMAND} -E compare_files ${CMAKE_CURRENT_SOURCE_DIR}/design/${kit} ${CMAKE_CURRENT_SOURCE_DIR}/ui/${kit})
+    endforeach()
+endif()
+
+# Explode's pipeline tests (tests/explode_tests.cpp).
+if (BACKTRACK_BUILD_TESTS)
+    add_executable(backtrack-explode-tests tests/explode_tests.cpp apps/explode/explode.cpp)
+    target_include_directories(backtrack-explode-tests PRIVATE apps/explode)
+    target_link_libraries(backtrack-explode-tests PRIVATE backtrack-core Threads::Threads)
+    add_test(NAME backtrack-explode-tests COMMAND backtrack-explode-tests)
+endif()
+
+# libFuzzer harnesses (fuzz/README.md): -DBACKTRACK_FUZZ=ON with Clang.
+if (BACKTRACK_FUZZ)
+    set(BACKTRACK_SURVEIL_LIB apps/surveil/model.cpp apps/surveil/notes.cpp apps/surveil/surveil.cpp)
+    add_executable(fuzz-decode-audio fuzz/fuzz_decode_audio.cpp apps/explode/explode.cpp)
+    add_executable(fuzz-base64 fuzz/fuzz_base64.cpp)
+    add_executable(fuzz-gguf-model fuzz/fuzz_gguf_model.cpp ${BACKTRACK_SURVEIL_LIB})
+    add_executable(fuzz-context fuzz/fuzz_context.cpp ${BACKTRACK_SURVEIL_LIB})
+    foreach(target fuzz-decode-audio fuzz-base64 fuzz-gguf-model fuzz-context)
+        target_include_directories(${target} PRIVATE apps/surveil apps/explode apps/common)
+        target_compile_options(${target} PRIVATE ${BACKTRACK_WARNINGS})
+        target_link_libraries(${target} PRIVATE backtrack-core backtrack-json Threads::Threads)
+        target_link_options(${target} PRIVATE -fsanitize=fuzzer)
     endforeach()
 endif()

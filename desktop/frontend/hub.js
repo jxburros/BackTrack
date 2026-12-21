@@ -5,7 +5,7 @@
   const invoke = window.__TAURI_INTERNALS__.invoke;
   const RELEASES = 'github.com/jxburros/BackTrack/releases';
   const tiles = {}, frames = {}, ready = {};
-  let apps = [], file = null, pending = {};
+  let apps = [], file = null, pending = {}, current = null;
 
   // ---- views: the hub, or one app's frame ----
   function show(view) {
@@ -18,15 +18,25 @@
       if (a.dataset.view === view) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
     }
     if (location.hash !== '#' + view) history.replaceState(null, '', '#' + view);
+    if (view !== current) window.dispatchEvent(new CustomEvent('bt-view', { detail: view })); // TRAIN polls only while shown
+    current = view;
   }
   window.addEventListener('hashchange', () => show(location.hash.slice(1)));
 
   function frameFor(app) {
-    if (frames[app.id] || app.state !== 'ready') return frames[app.id];
+    const had = frames[app.id];
+    if (app.state !== 'ready') return had;
+    // The desktop shell restarted the app's server on another port (the one it used went away).
+    if (had && had.dataset.url !== app.url) {
+      ready[app.id] = false;
+      had.dataset.url = app.url;
+      had.src = app.url;
+    }
+    if (had) return had;
     const f = document.createElement('iframe');
     f.className = 'hub-frame';
     f.title = app.name;
-    f.src = app.url;
+    f.src = f.dataset.url = app.url;
     f.hidden = true;
     document.body.append(f);
     frames[app.id] = f;
@@ -58,9 +68,15 @@
     }
   });
 
+  // The track goes to the first app picked, once: picking a tile later just opens the app.
   function open(app) {
     if (app.state === 'missing' || app.state === 'failed') return;
-    if (file) { pending[app.id] = file; hand(app.id); }
+    if (file) {
+      pending[app.id] = file;
+      $('drop-text').textContent = 'Sent ' + file.name + ' to ' + app.id.toUpperCase() + '. Drop another track, or click to pick.';
+      file = null;
+      hand(app.id);
+    }
     show(app.id);
   }
 
@@ -86,7 +102,12 @@
       const state = t.querySelector('.hub-tile-state'), note = t.querySelector('.hub-tile-note');
       t.dataset.state = app.state;
       note.textContent = '';
-      if (app.state === 'missing') {
+      if (app.state === 'missing' && !app.released) {
+        // No installer yet (Explode): say so, and send nobody to download one.
+        state.textContent = 'NOT RELEASED YET';
+        note.textContent = app.name + " doesn't have a desktop app yet; it comes in a later release.";
+        t.setAttribute('aria-disabled', 'true');
+      } else if (app.state === 'missing') {
         state.textContent = 'NOT INSTALLED';
         note.textContent = 'Install ' + app.name + ' from ' + RELEASES + ', then open BackTrack again.';
         t.setAttribute('aria-disabled', 'true');
@@ -103,11 +124,16 @@
     }
   }
 
+  // Quick while an app starts; then slowly, so a server that stops (and the one the shell starts
+  // in its place) shows on its tile.
+  let first = true;
   async function poll() {
-    apps = await invoke('status');
+    try { apps = await invoke('status'); } catch { setTimeout(poll, 3000); return; }
     render();
-    if (location.hash.length > 1 && location.hash !== '#hub') show(location.hash.slice(1));
-    if (apps.some((a) => a.state === 'starting')) setTimeout(poll, 300);
+    const starting = apps.some((a) => a.state === 'starting');
+    if ((first || starting) && location.hash.length > 1 && location.hash !== '#hub') show(location.hash.slice(1));
+    first = false;
+    setTimeout(poll, starting ? 300 : 3000);
   }
 
   // ---- the drop zone ----
@@ -123,7 +149,13 @@
     $('drop-text').textContent = f.name + ' / ' + (f.size / 1048576).toFixed(1) + ' MB — now pick ' + (names.join(' or ') || 'an app');
   }
   const drop = $('drop');
-  $('file').addEventListener('change', () => pick($('file').files[0]));
+  $('file').addEventListener('change', () => { pick($('file').files[0]); $('file').value = ''; });
+  // The file input is the zone's keyboard stop (visually hidden, as on the apps' pages): Enter
+  // opens the picker as Space does.
+  $('file').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('file').click(); } });
+  // A file dropped anywhere else must not replace the hub with the file.
+  document.addEventListener('dragover', (e) => { e.preventDefault(); if (e.dataTransfer && !drop.contains(e.target)) e.dataTransfer.dropEffect = 'none'; });
+  document.addEventListener('drop', (e) => e.preventDefault());
   drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.dataset.over = 'true'; });
   drop.addEventListener('dragleave', () => { delete drop.dataset.over; });
   drop.addEventListener('drop', (e) => { e.preventDefault(); delete drop.dataset.over; pick(e.dataTransfer.files[0]); });

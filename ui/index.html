@@ -4,18 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>BackTrack</title>
-<script>
-  // Before first paint: the server sets the app's theme; light mode (bt-theme) or ?theme= overrides it.
-  (() => {
-    const html = document.documentElement;
-    html.dataset.appTheme = html.dataset.theme;
-    let pick = '';
-    try { pick = localStorage.getItem('bt-theme') || ''; } catch {}
-    const q = new URLSearchParams(location.search).get('theme');
-    if (q) pick = q;
-    if (['xerox-riot', 'blast-zone', 'wiretap'].includes(pick)) html.dataset.theme = pick;
-  })();
-</script>
+<script src="theme.js"></script>
 <link rel="stylesheet" href="fonts/fonts.css">
 <link rel="stylesheet" href="backtrack.css">
 <link rel="stylesheet" href="app.css">
@@ -64,7 +53,8 @@
     </label>
 
     <div class="sv-source" id="source-row" hidden>
-      <div class="sv-wave-wrap" id="wave-wrap" title="Click to jump">
+      <div class="sv-wave-wrap" id="wave-wrap" title="Click to jump" tabindex="0" role="slider"
+           aria-label="Position in the track" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-valuetext="00:00.0">
         <canvas class="sv-wave" id="wave" aria-hidden="true"></canvas>
         <span class="sv-playhead" id="wave-head" aria-hidden="true"></span>
       </div>
@@ -121,8 +111,15 @@
         <div class="bt-readout" id="case-title">CASE FILE:</div>
         <div class="bt-readout bt-muted sv-subject" id="case-subject"></div>
         <p class="bt-label sv-warn" id="placeholder-note" hidden>Placeholder model: hand-set weights, no training. Expect rough notes.</p>
+        <!-- Only the visible part of the roll is drawn: the canvas is the size of the view and
+             stays in it (sticky) while #roll-size gives the scroll area the roll's full size. -->
         <div class="sv-roll" id="roll-wrap">
-          <canvas id="roll" tabindex="0" role="img" aria-describedby="legend"></canvas>
+          <div class="sv-roll__size" id="roll-size">
+            <div class="sv-roll__view" id="roll-view">
+              <canvas id="roll" tabindex="0" role="img" aria-describedby="legend"></canvas>
+              <span class="sv-roll__head" id="roll-head" aria-hidden="true" hidden></span>
+            </div>
+          </div>
         </div>
         <div class="sv-legend">
           <p class="bt-caption" id="legend">

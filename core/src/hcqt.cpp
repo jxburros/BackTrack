@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <limits>
+#include <utility>
 
 namespace backtrack {
 
@@ -88,8 +90,13 @@ Hcqt compute_hcqt(const std::vector<float> & mono, const HcqtConfig & cfg, const
                   double p0, double p1) {
     const int B = cfg.bins_per_octave();
     const int H = int(cfg.harmonics.size());
-    if (cfg.hop <= 0 || cfg.n_bins <= 0 || H == 0 || cfg.sample_rate <= 0)
+    if (cfg.hop <= 0 || cfg.n_bins <= 0 || H == 0 || cfg.sample_rate <= 0 || cfg.bins_per_semitone <= 0 ||
+        cfg.bins_per_semitone > 48 || cfg.n_bins > 4096 || H > 64)
         throw BadInput("invalid front-end configuration");
+    if (!(cfg.fmin > 0) || !std::isfinite(cfg.fmin) || !(cfg.top_fraction > 0.01) || cfg.top_fraction > 1)
+        throw BadInput("invalid front-end frequency range");
+    for (float h : cfg.harmonics)
+        if (!(h >= 1.0f / 64) || h > 64) throw BadInput("invalid front-end harmonic");
 
     // Extended bin range: every bin any harmonic reads.
     std::vector<int> offset(static_cast<size_t>(H));
@@ -118,7 +125,9 @@ Hcqt compute_hcqt(const std::vector<float> & mono, const HcqtConfig & cfg, const
         bin_group[size_t(e)] = o;
         n_groups = std::max(n_groups, o + 1);
     }
-    const int L = next_pow2(int(std::ceil(2.0 * q / cfg.top_fraction)) + 2);
+    const double kernel_max = std::ceil(2.0 * q / cfg.top_fraction) + 2;
+    if (!(kernel_max < double(1 << 24))) throw BadInput("invalid front-end settings (kernels too long)");
+    const int L = next_pow2(int(kernel_max));
     Fft fft(L);
 
     std::vector<Group> groups(static_cast<size_t>(n_groups));
@@ -160,15 +169,27 @@ Hcqt compute_hcqt(const std::vector<float> & mono, const HcqtConfig & cfg, const
     }
 
     Hcqt out;
+    if (mono.size() / size_t(cfg.hop) >= size_t(std::numeric_limits<int>::max())) throw BadInput("the audio is too long");
     out.n_frames = int(mono.size() / size_t(cfg.hop)) + 1;
     out.n_bins = cfg.n_bins;
     out.n_harmonics = H;
     const int T = out.n_frames;
-    std::vector<float> ext(size_t(T) * n_ext, 0.0f);
+    // Each extended bin is written straight to every [harmonic][frame][bin]
+    // place that reads it (no intermediate [frame][extended bin] buffer):
+    // targets[e] lists (h, k) with k = e + lo - offset[h] in 0..n_bins-1.
+    // Bins no kernel computes stay 0.
+    out.data.assign(size_t(H) * T * cfg.n_bins, 0.0f);
+    std::vector<std::vector<std::pair<int, int>>> targets(static_cast<size_t>(n_ext));
+    for (int e = 0; e < n_ext; e++)
+        for (int h = 0; h < H; h++) {
+            int k = e + lo - offset[size_t(h)];
+            if (k >= 0 && k < cfg.n_bins) targets[size_t(e)].emplace_back(h, k);
+        }
 
-    std::vector<float> signal = mono;
+    std::vector<float> decimated;
     for (int o = 0; o < n_groups; o++) {
-        if (o > 0) signal = decimate2(signal);
+        if (o > 0) decimated = decimate2(o == 1 ? mono : decimated);
+        const std::vector<float> & signal = o == 0 ? mono : decimated;
         const Group & g = groups[size_t(o)];
         if (g.kernels.empty()) continue;
         const double scale = std::pow(2.0, o);
@@ -183,21 +204,14 @@ Hcqt compute_hcqt(const std::vector<float> & mono, const HcqtConfig & cfg, const
                 buf[size_t(i)] = {s >= 0 && s < n ? signal[size_t(s)] : 0.0f, 0.0f};
             }
             fft.forward(buf.data());
-            float * row = &ext[size_t(t) * n_ext];
             for (const SparseKernel & k : g.kernels) {
+                const auto & dst = targets[size_t(k.ext_bin)];
+                if (dst.empty()) continue;
                 std::complex<float> acc(0, 0);
                 for (size_t j = 0; j < k.idx.size(); j++) acc += buf[size_t(k.idx[j])] * k.coef[j];
-                row[k.ext_bin] = normalise_magnitude(std::abs(acc));
+                const float v = normalise_magnitude(std::abs(acc));
+                for (const auto & [h, kk] : dst) out.data[(size_t(h) * T + t) * cfg.n_bins + kk] = v;
             }
-        }
-    }
-
-    out.data.assign(size_t(H) * T * cfg.n_bins, 0.0f);
-    for (int h = 0; h < H; h++) {
-        for (int t = 0; t < T; t++) {
-            const float * row = &ext[size_t(t) * n_ext];
-            float * dst = &out.data[(size_t(h) * T + t) * cfg.n_bins];
-            for (int k = 0; k < cfg.n_bins; k++) dst[k] = row[k + offset[size_t(h)] - lo];
         }
     }
     progress.set("front end", p1);

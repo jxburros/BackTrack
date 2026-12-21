@@ -1,0 +1,22 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "hub",
+  "description": "BackTrack (the hub): its own pages (hub.html with TRAIN) may list the apps and run the training. The apps' pages, served from 127.0.0.1 into its frames, get no access: they are remote and no capability names them.",
+  "windows": ["main"],
+  "local": true,
+  "permissions": [
+    "core:default",
+    "allow-status",
+    "allow-train-settings",
+    "allow-train-save",
+    "allow-train-versions",
+    "allow-train-pick",
+    "allow-train-check",
+    "allow-train-start",
+    "allow-train-start-queue",
+    "allow-train-fix",
+    "allow-train-stop",
+    "allow-train-poll",
+    "allow-train-install"
+  ]
+}

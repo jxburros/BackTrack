@@ -1,8 +1,14 @@
 # BackTrack CI: build against the pinned ggml, run the unit tests and the
-# end-to-end smoke tests (Surveil and Explode) on Linux, macOS and Windows; then, on Linux, the
+# end-to-end smoke tests (Surveil and Explode) on Linux, macOS and Windows, and again on
+# Linux under AddressSanitizer and UndefinedBehaviorSanitizer; then, on Linux, the
 # training code's parity check, few-second toy drum and bass training runs, the
-# performed-audio and augmentation checks, and the WebAssembly build checked against
-# the native binary.
+# performed-audio and augmentation checks, the pipeline's dry run, and the WebAssembly
+# build checked against the native binary; on Windows, the training checks that need no
+# PyTorch (chords, the pipeline's dry run and its scheduled-run script); and each libFuzzer
+# harness in fuzz/ for a minute.
+#
+# Actions are pinned to commits (the same ones release.yml uses); setup-python is not
+# pinned anywhere in this repository yet.
 name: ci
 
 on:
@@ -31,9 +37,11 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "20"
 
@@ -60,6 +68,7 @@ jobs:
                 echo "surveil=$dir/backtrack-surveil$ext" >> "$GITHUB_OUTPUT"
                 echo "explode=$dir/backtrack-explode$ext" >> "$GITHUB_OUTPUT"
                 echo "tests=$dir/backtrack-tests$ext" >> "$GITHUB_OUTPUT"
+                echo "explode_tests=$dir/backtrack-explode-tests$ext" >> "$GITHUB_OUTPUT"
                 exit 0
               fi
             done
@@ -69,6 +78,9 @@ jobs:
       - name: Unit tests
         run: '"${{ steps.bin.outputs.tests }}"'
 
+      - name: Unit tests (Explode)
+        run: '"${{ steps.bin.outputs.explode_tests }}"'
+
       - name: Smoke test
         run: python scripts/smoke-test.py "${{ steps.bin.outputs.surveil }}"
 
@@ -77,37 +89,149 @@ jobs:
 
       - name: Keep the Linux binary for the training job
         if: matrix.os == 'ubuntu-latest'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: backtrack-surveil-linux
           path: build/backtrack-surveil
           retention-days: 1
 
+  # The unit tests and both smoke tests under AddressSanitizer and UndefinedBehaviorSanitizer
+  # (docs/building.md, Sanitizers). Any UBSan report fails the job (halt_on_error); leak
+  # checks run for the unit tests only (the smoke tests stop their servers from outside).
+  sanitizers:
+    name: sanitizers (Linux, ASan + UBSan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ggml
+        run: npm ci
+
+      - name: Configure (RelWithDebInfo, ASan + UBSan)
+        run: |
+          flags="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF \
+            -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build
+        run: cmake --build build-asan -j 4
+
+      - name: Unit tests
+        run: ./build-asan/backtrack-tests
+
+      - name: Unit tests (Explode)
+        run: ./build-asan/backtrack-explode-tests
+
+      - name: Smoke test
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: python scripts/smoke-test.py build-asan/backtrack-surveil
+
+      - name: Smoke test (Explode)
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: python scripts/smoke-test-explode.py build-asan/backtrack-explode
+
   # training/: PyTorch and the binary must agree (front end and likelihoods),
   # and the pipeline must train, export and evaluate a model end to end.
+  # fuzz/: each libFuzzer harness for a minute from the checked-in seeds, with ASan and UBSan.
+  # A crash fails the job and uploads the input that caused it.
+  fuzz:
+    name: fuzz (libFuzzer, a minute per target)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20"
+
+      - name: Install ggml
+        run: npm ci
+
+      - name: Install Clang and its fuzzer runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 libclang-rt-18-dev
+
+      - name: Configure
+        run: |
+          cmake -B build-fuzz -DBACKTRACK_FUZZ=ON -DBACKTRACK_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF
+
+      - name: Build
+        run: cmake --build build-fuzz -j 4 --target fuzz-decode-audio fuzz-base64 fuzz-gguf-model fuzz-context
+
+      - name: Fuzz
+        run: |
+          mkdir -p fuzz-artifacts
+          status=0
+          for spec in decode-audio:audio:65536 base64::4096 gguf-model:gguf:131072 context:context:4096; do
+            IFS=: read -r name dict maxlen <<< "$spec"
+            work="$RUNNER_TEMP/corpus-$name"
+            mkdir -p "$work"
+            args=(-max_total_time=60 -max_len="$maxlen" -artifact_prefix="fuzz-artifacts/$name-")
+            [ -n "$dict" ] && args+=(-dict="fuzz/$dict.dict")
+            echo "::group::$name"
+            ./build-fuzz/fuzz-"$name" "$work" "fuzz/corpus/$name" "${args[@]}" || status=1
+            echo "::endgroup::"
+          done
+          exit $status
+
+      - name: Keep the inputs that crashed
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz-artifacts/
+          retention-days: 14
+
   training:
     needs: build
     name: training (parity, toy model)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: backtrack-surveil-linux
           path: build
 
+      # Pinned: the versions the training code was last checked with (docs/training-at-home.md).
       - name: Install NumPy and CPU PyTorch
         run: |
           chmod +x build/backtrack-surveil
           python -m pip install --upgrade pip
-          python -m pip install numpy
-          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==2.5.5
+          python -m pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu
 
       - name: Parity on the placeholder models
         run: python -m training.parity --binary build/backtrack-surveil --placeholders
@@ -138,6 +262,60 @@ jobs:
       - name: Chord and key labels and scores (a fraction of a second)
         run: python -m training.check_chords
 
+      # Every step's commands with the example config, nothing run (Song Deck and ACE-Step
+      # are not here: the dry run reports them as problems and still exits 0).
+      - name: Pipeline dry run and schedule printers
+        run: |
+          python -m training.pipeline --config training/pipeline.example.json --dry-run
+          for os in linux macos windows; do
+            python -m training.pipeline schedule --print "$os" --config training/pipeline.example.json > /dev/null
+          done
+
+  # The training checks that need no PyTorch, on Windows (the pipeline runs there too: Task
+  # Scheduler, the desktop hub's bundled trainer).
+  training-windows:
+    name: training (Windows, no PyTorch)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Chord and key labels and scores
+        run: python -m training.check_chords
+
+      - name: Pipeline dry run and schedule printer
+        run: |
+          python -m training.pipeline --config training/pipeline.example.json --dry-run
+          python -m training.pipeline schedule --print windows --config training/pipeline.example.json
+
+      # run-pipeline.ps1 under Windows PowerShell 5.1, as Task Scheduler starts it: a -Config
+      # relative to the folder it is started in, and a runs_dir with an environment variable.
+      # An unknown step makes the pipeline exit 2 right after the script has done its part.
+      - name: Scheduled-run script
+        shell: pwsh
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP "sched"
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          $cfg = Get-Content -Raw training/pipeline.example.json | ConvertFrom-Json
+          $cfg.runs_dir = '$RUNNER_TEMP/sched/runs'
+          $cfg | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 (Join-Path $work "pipeline.json")
+          $script = (Resolve-Path training/schedule/run-pipeline.ps1).Path
+          Push-Location $work
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Config pipeline.json -Python python -Steps nosuchstep
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 2) { throw "expected exit code 2 (unknown step), got $code" }
+          $log = Join-Path $work "runs/scheduled.log"
+          if (-not (Test-Path $log)) { throw "no scheduled.log in the runs folder" }
+          Get-Content $log
+          exit 0
+
   # wasm/: the WebAssembly build must give the native binary's notes.
   wasm:
     needs: build
@@ -145,13 +323,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "20"
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: backtrack-surveil-linux
           path: build

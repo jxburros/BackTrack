@@ -106,9 +106,32 @@ std::vector<uint8_t> write_midi(const std::vector<MidiPart> & parts, const MidiO
                 ev.push_back({0, 1, {cc, uint8_t(pair.first), uint8_t(pair.second)}});
         }
 
+        // Ticks, with notes of one pitch kept apart: a note-on before the same
+        // pitch's earlier note-off would leave players to guess which note
+        // the note-off ends, so the earlier note ends where the next starts
+        // (and a second note starting on the same tick is dropped).
+        std::vector<long> on_tick(notes.size()), off_tick(notes.size());
+        std::vector<bool> keep(notes.size(), true);
+        std::vector<long> last_of_pitch(128, -1);
         for (size_t i = 0; i < notes.size(); i++) {
+            on_tick[i] = to_tick(notes[i].start);
+            off_tick[i] = std::max(on_tick[i] + 1, to_tick(notes[i].end));
+            long & prev = last_of_pitch[size_t(clamp7(notes[i].pitch))];
+            if (prev >= 0 && on_tick[i] < off_tick[size_t(prev)]) {
+                if (on_tick[i] <= on_tick[size_t(prev)]) {
+                    off_tick[size_t(prev)] = std::max(off_tick[size_t(prev)], off_tick[i]);
+                    keep[i] = false;
+                    continue;
+                }
+                off_tick[size_t(prev)] = on_tick[i];
+            }
+            prev = long(i);
+        }
+
+        for (size_t i = 0; i < notes.size(); i++) {
+            if (!keep[i]) continue;
             const MidiNote & n = notes[i];
-            long on = to_tick(n.start), off = std::max(on + 1, to_tick(n.end));
+            const long on = on_tick[i], off = off_tick[i];
             uint8_t pitch = uint8_t(clamp7(n.pitch));
             ev.push_back({on, 2, {uint8_t(0x90 | ch), pitch, uint8_t(std::max(1, clamp7(n.velocity)))}});
             ev.push_back({off, 0, {uint8_t(0x80 | ch), pitch, 0}});

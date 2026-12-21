@@ -248,7 +248,7 @@ def architecture():
     b.text("EXPLODE", STENCIL, 70, ax + 22, y0 + 352, C["ink"])
     b.text("apps/explode", MONOB, 18, ax + 24, y0 + 436, C["ink"], tracking=1)
     b.text("stems. port 8827.", MONO, 22, ax + 24, y0 + 472, C["ink"])
-    b.text("coming in S0", MONOB, 18, ax + 24, y0 + 508, C["ink"], tracking=2)
+    b.text("placeholder model", MONOB, 18, ax + 24, y0 + 508, C["ink"], tracking=2)
     for yy in (y0 + 150, y0 + 450):
         arrow(b, cx + cw + 8, yy, ax - 8, yy, C["ink"])
 

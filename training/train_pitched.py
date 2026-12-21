@@ -40,7 +40,7 @@ import torch.nn.functional as F
 from . import augment, datasets, evaluate, export, features
 from .frontend import FrontEnd
 from .model import SurveilCNN
-from .train_drums import CPU_BATCH, GPU_BATCH, _atomic, prefetch, to_device
+from .train_drums import CPU_BATCH, GPU_BATCH, _atomic, load_checkpoint, prefetch, save_checkpoint, to_device
 
 # The default pitched layout: a 5x5 then a 3x3 trunk conv (16 and 8 channels), a 3x3 contour
 # head, a 32-channel pool and 5-frame note, onset and offset heads. About 5k parameters,
@@ -211,17 +211,15 @@ def run(a) -> dict:
     hist_path = out.with_suffix(".history.json")
     start_epoch, best, history = 0, (-float("inf"), None, None), []
     if a.resume and ckpt.exists():
-        st = torch.load(ckpt, weights_only=False, map_location="cpu")
-        model.load_state_dict(st["model"])
-        opt.load_state_dict(st["opt"])
-        sched.load_state_dict(st["sched"])
+        st = load_checkpoint(ckpt, model, opt, sched, max(total, 4), rng)
         start_epoch, best, history = st["epoch"], tuple(st["best"]), st.get("history") or []
         print(f"resumed at epoch {start_epoch} (best so far: epoch {best[1]}, {best[0]:.3f})", flush=True)
     elif a.resume:
         print(f"--resume: no checkpoint at {ckpt}, starting from scratch", flush=True)
 
     expand = features.Expander(fe, device)
-    data = prefetch(batches(feats, notes, masks, a.crop, r, batch, rng, a.gain_db, fe.frame_rate, n_out, bps))
+    data = prefetch(batches(feats, notes, masks, a.crop, r, batch, rng, a.gain_db, fe.frame_rate, n_out, bps), rng)
+    data_state = rng.bit_generator.state
     began = time.time()
     epoch = start_epoch
     stopped = "completed"
@@ -230,7 +228,8 @@ def run(a) -> dict:
         model.train()
         losses = torch.zeros((), device=device)
         for _ in range(steps):
-            x, y, m = to_device(next(data), expand, device)
+            b, data_state = next(data)
+            x, y, m = to_device(b, expand, device)
             loss = loss_fn(model(x), y, m, r, a.crop, n_out, a.pos_weight, a.offset_weight)
             opt.zero_grad()
             loss.backward()
@@ -249,8 +248,7 @@ def run(a) -> dict:
                  f"R {rep['overall']['recall']:.3f})" if rep else ""), flush=True)
         if vf > best[0]:
             best = (vf, epoch + 1, {k: v.detach().cpu().clone() for k, v in model.state_dict().items()})
-        _atomic(ckpt, lambda p: torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),
-                                           "epoch": epoch + 1, "best": list(best), "history": history}, p))
+        save_checkpoint(ckpt, model, opt, sched, epoch + 1, best, history, max(total, 4), data_state)
         _atomic(hist_path, lambda p: p.write_text(json.dumps(history, indent=1)))
         if a.patience and epoch + 1 - best[1] >= a.patience:
             print(f"early stop: no better valid score for {a.patience} epochs after epoch {best[1]}")

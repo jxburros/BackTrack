@@ -22,6 +22,7 @@
 #include "backtrack/ggml_util.h"
 #include "backtrack/hcqt.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>

@@ -10,6 +10,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -33,8 +34,12 @@ struct Result {
 };
 
 // activations / hcqt, when given, receive the model's raw likelihoods and
-// its input (for the training code's parity check).
+// its input (for the training code's parity check). The second form takes
+// the audio over and frees it once it is mixed down (less peak memory).
 Result transcribe(const backtrack::Audio & audio, const Model & model, const PickOptions & options,
+                  const backtrack::Progress & progress = {}, Activations * activations = nullptr,
+                  backtrack::Hcqt * hcqt = nullptr);
+Result transcribe(backtrack::Audio && audio, const Model & model, const PickOptions & options,
                   const backtrack::Progress & progress = {}, Activations * activations = nullptr,
                   backtrack::Hcqt * hcqt = nullptr);
 
@@ -80,9 +85,12 @@ public:
     // model "drums" and the like); otherwise the best model covering
     // `source`, trained before placeholder. Throws NotFound.
     std::string choose(const std::string & requested, const std::string & source) const;
+    // Model `id` lists `source` among its audio.stems.
+    bool covers(const std::string & id, const std::string & source) const;
     const Model & get(const std::string & id);
 
 private:
+    void scan(const std::vector<std::string> & dirs, const std::vector<std::string> & files);
     std::vector<ModelEntry> entries_;
     std::map<std::string, std::unique_ptr<Model>> loaded_;
     std::mutex mu_;

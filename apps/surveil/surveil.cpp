@@ -18,22 +18,28 @@ using nlohmann::json;
 
 namespace surveil {
 
-Result transcribe(const backtrack::Audio & audio, const Model & model, const PickOptions & opt,
-                  const backtrack::Progress & progress, Activations * act_out, backtrack::Hcqt * hcqt_out) {
+namespace {
+
+// The pipeline from mono samples at `rate`, freeing each stage's input once
+// the next has it: for an hour of audio the front end's output (about
+// 2.6 GB) dominates, and nothing else of that size is alive beside it.
+Result transcribe_mono(std::vector<float> mono, int rate, double seconds, const Model & model, const PickOptions & opt,
+                       const backtrack::Progress & progress, Activations * act_out, backtrack::Hcqt * hcqt_out) {
     const ModelSpec & spec = model.spec();
-    progress.step("resample", 0.02);
-    std::vector<float> mono = backtrack::resample(backtrack::to_mono(audio), audio.sample_rate, spec.front.sample_rate, progress);
+    if (rate != spec.front.sample_rate) mono = backtrack::resample(mono, rate, spec.front.sample_rate, progress);
     backtrack::Hcqt hcqt = backtrack::compute_hcqt(mono, spec.front, progress, 0.05, 0.45);
+    mono = std::vector<float>();
     Activations act = model.run(hcqt, progress, 0.45, 0.9);
     if (hcqt_out) *hcqt_out = std::move(hcqt);
+    else hcqt = backtrack::Hcqt();
     progress.step("notes", 0.92);
 
     Result r;
-    r.notes = pick_notes(act, spec, opt);
+    r.seconds = seconds;
+    r.notes = pick_notes(act, spec, opt, progress);
     r.model = spec.id;
     r.kind = spec.kind;
     r.source = opt.source;
-    r.seconds = audio.seconds();
     for (Note & n : r.notes) n.end = std::min(n.end, std::max(n.start + 1e-3, r.seconds));
 
     if (opt.context.tempo) r.tempo = *opt.context.tempo;
@@ -51,6 +57,22 @@ Result transcribe(const backtrack::Audio & audio, const Model & model, const Pic
     if (act_out) *act_out = std::move(act);
     progress.set("done", 1.0);
     return r;
+}
+
+} // namespace
+
+Result transcribe(const backtrack::Audio & audio, const Model & model, const PickOptions & opt,
+                  const backtrack::Progress & progress, Activations * act_out, backtrack::Hcqt * hcqt_out) {
+    progress.step("resample", 0.02);
+    return transcribe_mono(backtrack::to_mono(audio), audio.sample_rate, audio.seconds(), model, opt, progress, act_out, hcqt_out);
+}
+
+Result transcribe(backtrack::Audio && audio, const Model & model, const PickOptions & opt,
+                  const backtrack::Progress & progress, Activations * act_out, backtrack::Hcqt * hcqt_out) {
+    progress.step("resample", 0.02);
+    const int rate = audio.sample_rate;
+    const double seconds = audio.seconds();
+    return transcribe_mono(backtrack::to_mono(std::move(audio)), rate, seconds, model, opt, progress, act_out, hcqt_out);
 }
 
 json activations_json(const Activations & a, const ModelSpec & spec) {
@@ -218,7 +240,17 @@ ModelEntry describe(const backtrack::GgufFile & f, const std::string & id, const
 
 Registry::Registry(std::string device, int threads, std::vector<std::string> dirs, std::vector<std::string> files) {
     backend_ = backtrack::init_backend(device, threads, &device_name_);
+    // A throwing constructor gets no destructor: free the backend here (a bad --model file).
+    try {
+        scan(dirs, files);
+    } catch (...) {
+        ggml_backend_free(backend_);
+        backend_ = nullptr;
+        throw;
+    }
+}
 
+void Registry::scan(const std::vector<std::string> & dirs, const std::vector<std::string> & files) {
     for (const char * kind : {"pitched", "drums"}) {
         auto f = make_placeholder(kind, "wired", 0);
         entries_.push_back(describe(*f, std::string(kind) == "drums" ? "placeholder-drums" : "placeholder", ""));
@@ -272,6 +304,12 @@ std::string Registry::choose(const std::string & requested, const std::string & 
         for (const ModelEntry & e : entries_)
             if (e.placeholder == placeholder && covers(e, source)) return e.id;
     throw NotFound("no installed model transcribes '" + source + "'");
+}
+
+bool Registry::covers(const std::string & id, const std::string & source) const {
+    for (const ModelEntry & e : entries_)
+        if (e.id == id) return std::find(e.stems.begin(), e.stems.end(), source) != e.stems.end();
+    return false;
 }
 
 const Model & Registry::get(const std::string & id) {

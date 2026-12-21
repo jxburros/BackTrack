@@ -31,7 +31,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from . import datasets, export, features
+from . import datasets, export, features, libraries
 from .frontend import read_wav, to_mono
 
 TOLERANCE = 0.05
@@ -358,6 +358,10 @@ def load_items(a, stats: dict | None = None, stems=None) -> list:
     # Libraries (training.libraries import) are Song Deck-format datasets without separated stems or
     # performances: read with their own audio choices.
     sets = [(d, a.audio) for d in a.data or []] + [(d, getattr(a, "library_audio", "stem")) for d in getattr(a, "library", None) or []]
+    skip = libraries.subsets_to_skip(d for d, _ in sets)
+    for d, why in skip.items():
+        print(f"{d}: {why}", flush=True)
+    sets = [(d, c) for d, c in sets if str(d) not in skip]
     if stems:
         for d, choices in sets:
             for audio in choices.split(","):

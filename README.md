@@ -13,8 +13,11 @@ Each works on its own (command line, or the page the binary serves) and as a pro
 transcription bridge contracts. Everything runs locally on [ggml](https://github.com/ggml-org/ggml),
 with weights in GGUF; no Python at run time.
 
-> **Status: M4 released (v0.6.1); M5 started.** Explode runs on the shared core with a
-> placeholder model (masks, no training): rough stems that always sum back to the mix. Surveil has trained models for **drums**, **bass** and **melody**
+> **Status: 0.7.1, milestone M5 in progress; the latest release is v0.6.1 (M4).** Explode's first
+> stage (S0) is built: it runs on the shared core with a placeholder model (masks, no training),
+> rough stems that always sum back to the mix, from source only (the release archives and
+> installers carry Surveil; Explode joins them with its first trained model). Surveil has trained
+> models for **drums**, **bass** and **melody**
 > (lead lines and vocals), each well ahead of Song Deck's built-in transcription on unseen rendered
 > songs ([weights/](weights/README.md): drums F 0.85 against 0.53, bass 0.47 against 0.21, sung
 > leads 0.68 against 0.37), and runs in WebAssembly inside Song Deck ([wasm/](wasm/README.md)).
@@ -28,6 +31,13 @@ with weights in GGUF; no Python at run time.
 *BackTrack Surveil* (`-setup.exe` on Windows, `.dmg` on macOS, `.deb` or `.AppImage` on Linux)
 and open it like any other app. *BackTrack*, the hub, shows every BackTrack app you have
 installed in one window. See [the desktop apps](docs/desktop.md).
+
+**System requirements:** the x64 downloads (Windows, Linux and Intel macOS archives and
+installers) need a CPU with AVX2, FMA and F16C: Intel Core from Haswell (2013) on, AMD from
+Excavator (2015) and Zen (2017) on; some budget Pentium, Celeron and Atom chips lack them. On
+such a CPU the binary stops with an error at start-up; build it from source for that machine
+instead ([docs/building.md](docs/building.md#cpu-features)). The Apple Silicon build has no such
+requirement.
 
 **Command line:** unpack the archive for your platform and run `backtrack-surveil serve`, then
 open http://127.0.0.1:8826. On Windows you can also double-click `backtrack-surveil.exe`: it
@@ -63,8 +73,9 @@ backtrack-surveil INPUT [--stem mix|vocals|bass|drums|piano|guitar|melody|other]
                         [--key "A minor"] [--tempo 120] [--chords chords.json] [--program 33]
                         [--pitch-bends] [-o out.mid] [--json out.json|-]
                         [--activations likelihoods.json|-] [--hcqt hcqt.npy]
-                        [--model ID|FILE.gguf] [--device NAME] [--threads N]
+                        [--model ID|FILE.gguf] [--device NAME] [--threads N] [--max-seconds 3600]
 backtrack-surveil serve [--host 127.0.0.1] [--port 8826] [--api-key KEY] [--allow-origin URL]
+                        [--allow-host NAME] [--max-body-mb 512] [--max-queue 4] [--max-seconds 3600]
 backtrack-surveil models | devices
 backtrack-surveil make-placeholder -o FILE.gguf [--kind drums] [--init random --seed N] [--head temporal]
 ```
@@ -90,13 +101,16 @@ Song Deck can also run Surveil inside its page with nothing to install: the WebA
 ```bash
 backtrack-explode INPUT [--stems vocals,drums,bass,other | --stems vocals,instrumental]
                         [--augment | --passes 1-4] [--format pcm16|pcm24|float32]
-                        [-o DIR] [--json out.json|-] [--chunk SECONDS] [--model ID]
+                        [-o DIR] [--json out.json|-] [--chunk 2-60] [--overlap SECONDS]
+                        [--threads N] [--max-seconds 3600] [--model ID]
 backtrack-explode serve [--host 127.0.0.1] [--port 8827] [--api-key KEY] [--allow-origin URL]
+                        [--allow-host NAME] [--max-body-mb 512] [--max-queue 4] [--threads N]
 backtrack-explode models
 ```
 
 Stems are 44.1 kHz stereo WAV files, one per stem, and they sum back to the input. `other` (or
-`instrumental`, on request) holds whatever the other stems don't. `--augment` averages a second,
+`instrumental`, on request) holds whatever the other stems don't, except that `instrumental`
+never holds the vocals: asked for alone it is the mix minus the vocals. `--augment` averages a second,
 polarity-flipped and channel-swapped pass. In Song Deck, add a separation provider at
 `http://127.0.0.1:8827`: it implements `POST /separate` with `GET /info`'s `stems` and
 `on_request_stems` ([docs/http-api.md](docs/http-api.md#backtrack-explode)). The placeholder is
@@ -105,7 +119,10 @@ RoFormer model in Song Deck.
 
 ## How it works
 
-![How it fits: your audio and the model weights go through core/ into Surveil (and Explode, coming in S0), which you reach from the CLI, the page or Song Deck](docs/images/architecture.jpg)
+![How it fits: your audio and the model weights go through core/ into Surveil and Explode, which you reach from the CLI, the page or Song Deck](docs/images/architecture.jpg)
+
+*Explode (apps/explode) is built since 0.7.0 (S0, with a placeholder model); the drawing still
+labels it "coming in S0".*
 
 Audio is resampled to 22.05 kHz mono and turned into a harmonic constant-Q spectrogram
 ([docs/front-end.md](docs/front-end.md)). A small convolutional network on ggml gives, per

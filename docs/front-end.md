@@ -77,3 +77,12 @@ below 0. The scale is fixed, not per clip, so chunks and whole files agree.
 
 `data[(h × n_frames + t) × n_bins + k]`, which is the ggml input tensor
 `[n_bins, n_frames, n_harmonics]`.
+
+The C++ front end writes each extended bin straight into every `(h, k)` place that reads it, so
+the extended transform is never stored as a whole; the numbers are the same. The output itself
+is `n_harmonics × n_bins × 4` bytes per frame [8.4 kB, about 43 MB per minute at 86 frames a
+second], the largest thing alive during a transcription: about 2.6 GB for the one-hour input
+limit ([http-api.md](./http-api.md), "Input length").
+
+Settings out of range are refused before any work (and a model's metadata is checked against
+narrower ranges when it loads; [gguf-metadata.md](./gguf-metadata.md)).

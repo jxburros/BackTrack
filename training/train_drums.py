@@ -25,7 +25,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import pickle
 import queue
+import random
 import sys
 import threading
 import time
@@ -76,15 +78,17 @@ def batches(feats, targets, masks, crop, radius, batch, rng, gain_db):
         yield np.stack(xs), np.stack(ys), np.stack(ms), g
 
 
-def prefetch(gen, depth=4):
+def prefetch(gen, rng=None, depth=4):
     """Runs a batch generator in a background thread (batch assembly overlaps
-    the training step; numpy copies release the GIL)."""
+    the training step; numpy copies release the GIL). With rng (the generator's
+    random source), yields (batch, rng state right after that batch): the thread
+    draws ahead, so the checkpoint keeps the state of the last batch trained on."""
     q: queue.Queue = queue.Queue(maxsize=depth)
 
     def work():
         try:
             for b in gen:
-                q.put(b)
+                q.put((b, rng.bit_generator.state if rng is not None else None))
         except BaseException as e:  # surfaced in the training thread
             q.put(e)
 
@@ -93,7 +97,54 @@ def prefetch(gen, depth=4):
         b = q.get()
         if isinstance(b, BaseException):
             raise b
-        yield b
+        yield b if rng is not None else b[0]
+
+
+def rng_states(data_state) -> dict:
+    """Every random source a resumed run must continue from (plain values and tensors:
+    torch.load(weights_only=True) reads them)."""
+    name, keys, pos, has_gauss, cached = np.random.get_state()
+    return {"python": random.getstate(), "numpy": [name, keys.tolist(), pos, has_gauss, cached], "data": data_state,
+            "torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []}
+
+
+def set_rng_states(st: dict, rng) -> None:
+    random.setstate(tuple(st["python"][:1]) + (tuple(st["python"][1]),) + tuple(st["python"][2:]))
+    name, keys, pos, has_gauss, cached = st["numpy"]
+    np.random.set_state((name, np.array(keys, dtype=np.uint32), pos, has_gauss, cached))
+    if st.get("data"):
+        rng.bit_generator.state = st["data"]
+    torch.set_rng_state(st["torch"])
+    if st.get("cuda") and torch.cuda.is_available() and len(st["cuda"]) == torch.cuda.device_count():
+        torch.cuda.set_rng_state_all(st["cuda"])
+
+
+def save_checkpoint(path: Path, model, opt, sched, epoch: int, best, history, total_steps: int, data_state) -> None:
+    _atomic(path, lambda p: torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),
+                                        "epoch": epoch, "best": list(best), "history": history,
+                                        "total_steps": total_steps, "rng": rng_states(data_state)}, p))
+
+
+def load_checkpoint(path: Path, model, opt, sched, total_steps: int, rng) -> dict:
+    """The --resume checkpoint, read with weights_only=True (tensors and plain values only, no
+    arbitrary objects). The learning-rate schedule spans epochs x steps per epoch: a checkpoint
+    made for another length fails here, before any training, instead of mid-run."""
+    try:
+        st = torch.load(path, weights_only=True, map_location="cpu")
+    except pickle.UnpicklingError as e:
+        raise SystemExit(f"--resume: the checkpoint {path} can't be read safely ({str(e).splitlines()[0]}); it was "
+                         "probably written by an older BackTrack: delete it to start over")
+    made_for = st.get("total_steps", (st.get("sched") or {}).get("total_steps"))
+    if made_for is not None and made_for != total_steps:
+        raise SystemExit(f"--resume: the checkpoint {path} was made for {made_for} training steps and this run has "
+                         f"{total_steps} (--epochs x --steps-per-epoch, which follows --batch, --crop and the data when "
+                         "not given): resume with the arguments that made it, or delete it to start over")
+    model.load_state_dict(st["model"])
+    opt.load_state_dict(st["opt"])
+    sched.load_state_dict(st["sched"])
+    if st.get("rng"):
+        set_rng_states(st["rng"], rng)
+    return st
 
 
 def to_device(b, expand, device):
@@ -203,10 +254,7 @@ def run(a) -> dict:
     hist_path = out.with_suffix(".history.json")
     start_epoch, best, history = 0, (-float("inf"), None, None), []
     if a.resume and ckpt.exists():
-        st = torch.load(ckpt, weights_only=False, map_location="cpu")
-        model.load_state_dict(st["model"])
-        opt.load_state_dict(st["opt"])
-        sched.load_state_dict(st["sched"])
+        st = load_checkpoint(ckpt, model, opt, sched, max(total, 4), rng)
         start_epoch, best = st["epoch"], tuple(st["best"])
         history = st.get("history")
         if history is None and hist_path.exists():  # checkpoints written before the history moved into them
@@ -217,7 +265,8 @@ def run(a) -> dict:
         print(f"--resume: no checkpoint at {ckpt}, starting from scratch", flush=True)
 
     expand = features.Expander(fe, device)
-    data = prefetch(batches(feats, targets, masks, a.crop, r, batch, rng, a.gain_db))
+    data = prefetch(batches(feats, targets, masks, a.crop, r, batch, rng, a.gain_db), rng)
+    data_state = rng.bit_generator.state
     pos_weight = torch.tensor(a.pos_weight * balance, dtype=torch.float32, device=device)
     began = time.time()
     epoch = start_epoch
@@ -227,7 +276,8 @@ def run(a) -> dict:
         model.train()
         losses = torch.zeros((), device=device)
         for _ in range(steps):
-            x, y, m = to_device(next(data), expand, device)
+            b, data_state = next(data)
+            x, y, m = to_device(b, expand, device)
             logits = model(x)["onset"][:, r : r + a.crop]
             loss = masked_loss(logits, y, m, pos_weight)
             opt.zero_grad()
@@ -248,8 +298,7 @@ def run(a) -> dict:
               + (f", valid mean class F {rep['mean_class_f']:.3f} (overall {rep['overall']['f']:.3f})" if rep else ""), flush=True)
         if vf > best[0]:
             best = (vf, epoch + 1, {k: v.detach().cpu().clone() for k, v in model.state_dict().items()})
-        _atomic(ckpt, lambda p: torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),
-                                           "epoch": epoch + 1, "best": list(best), "history": history}, p))
+        save_checkpoint(ckpt, model, opt, sched, epoch + 1, best, history, max(total, 4), data_state)
         _atomic(hist_path, lambda p: p.write_text(json.dumps(history, indent=1)))
         if a.patience and epoch + 1 - best[1] >= a.patience:
             print(f"early stop: no better valid score for {a.patience} epochs after epoch {best[1]}")

@@ -30,7 +30,6 @@ from pathlib import Path
 
 from .chords import song_chords, song_keys
 from .midi import read_notes
-from .model import DRUM_CLASSES
 
 # General MIDI drum notes -> class index (the M3 contract's mapping).
 GM_DRUMS = {
@@ -402,6 +401,8 @@ def read_egmd(root, limit: int = 0, splits=SPLITS) -> list[Item]:
 
 
 def summary(items: list[Item]) -> str:
+    from .model import DRUM_CLASSES  # here, not at the top: training.model needs PyTorch, the readers don't
+
     out = []
     for sp in SPLITS:
         it = [i for i in items if i.split == sp]
