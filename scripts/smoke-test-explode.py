@@ -219,8 +219,18 @@ def main():
         write_long_mix(tmp / "long4.wav", 240)
         rc1, short_mb, how1 = peak_memory_mb([str(BIN), str(tmp / "short.wav"), "-o", str(tmp / "mem"), "--threads", "2"])
         rc2, long_mb, how2 = peak_memory_mb([str(BIN), str(tmp / "long4.wav"), "-o", str(tmp / "mem"), "--threads", "2"])
-        ok(rc1 == 0 and rc2 == 0 and long_mb - short_mb < 250,
-           f"memory is bounded by the chunks, not the song (30 s: {short_mb:.0f} MB ({how1}), 240 s: {long_mb:.0f} MB ({how2}))")
+        bounded = rc1 == 0 and rc2 == 0 and long_mb - short_mb < 250
+        ok(bounded, f"memory is bounded by the chunks, not the song (30 s: {short_mb:.0f} MB ({how1}), 240 s: {long_mb:.0f} MB ({how2}))")
+        if not bounded:  # what the growth follows: the length, the output written, or the workers
+            write_long_mix(tmp / "mid.wav", 120)
+            for label, wav, extra in [("120 s", "mid.wav", []), ("240 s, pcm16", "long4.wav", ["--format", "pcm16"]),
+                                      ("240 s, float32", "long4.wav", ["--format", "float32"]),
+                                      ("240 s, 1 thread", "long4.wav", ["--threads", "1"]),
+                                      ("30 s, 1 thread", "short.wav", ["--threads", "1"])]:
+                threads = [] if "--threads" in extra else ["--threads", "2"]
+                args = [str(BIN), str(tmp / wav), "-o", str(tmp / "mem"), *threads, *extra]
+                rc, mb, how = peak_memory_mb(args)
+                print(f"       {label}: {mb:.0f} MB ({how}), exit {rc}")
 
     print("== server")
     port = smoke.free_port()
