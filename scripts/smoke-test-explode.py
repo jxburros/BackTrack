@@ -92,6 +92,25 @@ def peak_rss_mb(args):
     return int(out[0]), int(out[1]) / scale
 
 
+def peak_memory_mb(args):
+    """(return code, peak MB, what was measured) of a command. On macOS the peak memory footprint
+    from /usr/bin/time -l: the system's own count of memory in use (what Activity Monitor shows).
+    Its resident size also counts pages of freed blocks the allocator keeps until the system needs
+    them, so it grows with whatever a program has freed. Elsewhere, the peak resident size."""
+    if platform.system() == "Darwin" and Path("/usr/bin/time").exists():
+        r = subprocess.run(["/usr/bin/time", "-l", *args], capture_output=True, text=True)
+        stats = {}
+        for line in r.stderr.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].isdigit():
+                stats[parts[1]] = int(parts[0])
+        if "peak memory footprint" in stats:
+            rss = stats.get("maximum resident set size", 0) / (1024 * 1024)
+            return r.returncode, stats["peak memory footprint"] / (1024 * 1024), f"footprint; resident {rss:.0f} MB"
+    rc, mb = peak_rss_mb(args)
+    return rc, mb, "resident"
+
+
 def read_wav(data):
     """(rate, channels, samples as floats) for 16- and 24-bit PCM and 32-bit float WAV bytes."""
     pos, fmt, raw = 12, None, b""
@@ -198,10 +217,10 @@ def main():
     if platform.system() in ("Linux", "Darwin"):
         write_long_mix(tmp / "short.wav", 30)
         write_long_mix(tmp / "long4.wav", 240)
-        rc1, short_mb = peak_rss_mb([str(BIN), str(tmp / "short.wav"), "-o", str(tmp / "mem"), "--threads", "2"])
-        rc2, long_mb = peak_rss_mb([str(BIN), str(tmp / "long4.wav"), "-o", str(tmp / "mem"), "--threads", "2"])
+        rc1, short_mb, how1 = peak_memory_mb([str(BIN), str(tmp / "short.wav"), "-o", str(tmp / "mem"), "--threads", "2"])
+        rc2, long_mb, how2 = peak_memory_mb([str(BIN), str(tmp / "long4.wav"), "-o", str(tmp / "mem"), "--threads", "2"])
         ok(rc1 == 0 and rc2 == 0 and long_mb - short_mb < 250,
-           f"memory is bounded by the chunks, not the song (30 s: {short_mb:.0f} MB, 240 s: {long_mb:.0f} MB)")
+           f"memory is bounded by the chunks, not the song (30 s: {short_mb:.0f} MB ({how1}), 240 s: {long_mb:.0f} MB ({how2}))")
 
     print("== server")
     port = smoke.free_port()

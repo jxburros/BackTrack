@@ -158,7 +158,20 @@ Audio decode_audio(const uint8_t * data, size_t size, double max_seconds) {
 Audio load_audio_file(const std::string & path, double max_seconds) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw BadInput("cannot open " + path);
-    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    f.seekg(0, std::ios::end);
+    // Read at the file's size in one go: building the vector from a stream iterator doubles it
+    // as it grows, leaving freed copies as long as the file behind (which an allocator that
+    // keeps freed pages resident, as macOS's does, carries into the peak).
+    std::vector<uint8_t> bytes;
+    const std::streamoff size = f.tellg();
+    if (size > 0) {
+        bytes.resize(size_t(size));
+        f.seekg(0);
+        if (!f.read(reinterpret_cast<char *>(bytes.data()), size)) throw BadInput("cannot read " + path);
+    } else {  // empty, or not seekable (a pipe: the seek failed, so it is still at its start)
+        f.clear();
+        bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    }
     return decode_audio(bytes.data(), bytes.size(), max_seconds);
 }
 
