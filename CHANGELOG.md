@@ -36,6 +36,11 @@ Fixes from a full audit of the apps, the hub, training and CI.
 
 ### Fixed
 
+- **Decoding no longer copies the whole song once more at its end**: the decoder reserved the
+  expected length exactly, then its last read overflowed it. Explode now folds audio to stereo
+  as it is decoded (the song is never held interleaved), maps input files instead of reading
+  them onto the heap, and allocates each chunk's result on the thread that frees it. On macOS,
+  whose allocator keeps freed blocks, the old way made Explode's memory grow with the song.
 - **Explode memory no longer grows with song length** on the command line (stems stream to disk
   as chunks finish: 10 minutes peaks at 0.5 GB on one thread, was 2.2 GB) and is about a third
   lower in `serve` (10 minutes float32: 2.2 GB, was 3.5 GB); chunks run on several threads
