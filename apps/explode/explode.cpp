@@ -423,13 +423,18 @@ void release_free_memory() {
 #endif
 }
 
-// Before the chunks start, and after each one. macOS's allocator keeps the pages of freed
-// blocks resident (marked reusable) until the system needs them. Freed just before the workers
-// start are the file's bytes and the interleaved decoded samples, both as long as the song, so
-// without this the peak grew with the song (the CI smoke test: 467 MB for 30 s, 834 MB for 4
-// minutes). glibc returns large blocks at once and needs no help here.
+// Before the chunks start, and after each one: hands freed memory back to the system. Freed
+// just before the workers start are the file's bytes and the interleaved decoded samples, both
+// as long as the song; an allocator that keeps freed pages resident (macOS's, until the system
+// needs them) would otherwise carry them into the peak, which then grew with the song (the CI
+// smoke test on macOS: 467 MB for 30 s, 834 MB for 4 minutes). Checked on Linux with glibc
+// told to keep freed memory (MALLOC_MMAP_THRESHOLD_ and MALLOC_TRIM_THRESHOLD_ at 4 GB): growth
+// from 30 s to 4 minutes 283 MB without this, 130 MB with it; 157 and 124 MB with glibc's
+// defaults. A trim per chunk (20 s of audio) costs next to nothing.
 void relieve_memory_pressure() {
-#if defined(__APPLE__)
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#elif defined(__APPLE__)
     malloc_zone_pressure_relief(nullptr, 0);
 #endif
 }
